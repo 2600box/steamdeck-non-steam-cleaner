@@ -1,0 +1,5 @@
+reports/
+*.key
+*api key*
+*.token
+.cache/
