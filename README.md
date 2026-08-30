@@ -1,77 +1,124 @@
-# SteamDeck-Non-Steam-Cleaner
+# Steamdeck NonSteam Cleaner
 
-A single-file Bash tool for Steam Deck / SteamOS (desktop mode) that finds orphaned
-Steam data left behind by uninstalled games, and identifies non-Steam games and
-launcher shortcuts so their Proton prefixes are never mistaken for orphans.
+A single-file Bash tool for Steam Deck / SteamOS (desktop mode) that finds disk
+space wasted by **uninstalled Steam games** and correctly tells them apart from
+**non-Steam games and launchers that are still installed** — so a Ubisoft Connect
+or Epic Games title you actively play never gets flagged as junk.
 
-Report-only by default — nothing is deleted unless you explicitly ask for it.
+**Report-only by default.** It scans and shows you exactly what it found; nothing
+is deleted unless you explicitly ask for it.
 
-## What it finds
+## What it actually does
 
-- Orphaned `compatdata` (Proton prefixes) with no matching installed game
-- Orphaned `shadercache`, workshop content, and leftover `common/` game folders
-- Partial downloads and corrupt download chunks
-- Rebuildable Steam/Mesa caches (browser cache, icon cache, logs, Mesa shader cache)
-- Leftover Proton install archives (`proton_dist.tar`)
-- Empty Proton prefixes (stock skeleton, no game, no save data) vs. ones that still
-  hold real save data
-- Non-Steam games and launcher shortcuts that are still active, cross-referenced
-  against `config.vdf`'s `CompatToolMapping` so they are never flagged as deletable
+Steam is bad at cleaning up after itself. Uninstalling a game routinely leaves
+behind its Proton prefix (which can hold save data), its shader cache, workshop
+content, and sometimes the game files themselves — often multiple gigabytes, and
+scattered across every drive you've ever installed to. This tool walks every
+Steam library it can find and reports all of it in one place, grouped by game.
 
-Results are grouped per game (a title's prefix, shader cache, and leftover game
-folder are shown together with a combined size) and sorted biggest first.
+### What it finds
 
-## Name resolution
+| Category | What it is |
+|---|---|
+| Orphaned Proton prefix | `compatdata/<id>` with no matching installed game |
+| Empty Proton prefix | Same, but inspected and confirmed to hold **no save data** — safe to delete outright |
+| Orphaned shader cache | `shadercache/<id>` for a game that's gone |
+| Orphaned game folder | Leftover `common/<dir>` with no install manifest |
+| Orphaned workshop content | Mods/items for a game no longer installed |
+| Partial downloads / corrupt chunks | Interrupted or failed downloads |
+| Rebuildable Steam/Mesa caches | Browser cache, icon cache, client logs, Mesa shader cache |
+| Leftover Proton archives | `proton_dist.tar` left behind after a Proton version was installed |
+| **Active non-Steam games** | Reported separately, marked "in use" — never suggested for deletion |
 
-Names are resolved, in order, from:
+### The non-Steam problem this solves
+
+Non-Steam shortcuts and launchers (Ubisoft Connect, Epic Games Store, Heroic,
+Lutris, standalone `.exe`s you've added yourself) don't get an `.acf` manifest, so
+a naive scanner treats every one of their Proton prefixes as an orphan the moment
+it's found. This tool cross-references `config.vdf`'s `CompatToolMapping` — the
+same data Steam itself uses to know which Proton build to launch a title with — to
+confirm a prefix is still genuinely in use before ever calling it an orphan.
+
+### Naming things correctly
+
+A leftover folder's AppID or path alone rarely tells you what game it was. Names
+are resolved, in order, from whichever source actually has an answer:
 
 1. Local `.acf` manifests and `shortcuts.vdf`
-2. Steam's own local app database (`appcache/appinfo.vdf`) — works offline
-3. Inspection of a Proton prefix's contents (installed program, or game/publisher
-   folders under Documents / Saved Games / AppData) when nothing else names it
-4. The Steam Store API, as a last resort, with a persistent on-disk cache
+2. Steam's own local app database (`appcache/appinfo.vdf`) — instant, works offline
+3. Inspection of a Proton prefix's contents (the installed program, or
+   game/publisher folders under Documents / Saved Games / AppData) when nothing
+   else names it
+4. The Steam Store API, as a last resort, with a persistent on-disk cache so
+   repeat scans don't re-fetch the same names
+
+Every result is also **grouped by game** — a title's Proton prefix, shader cache,
+and leftover game folder are shown together with one combined size, sorted
+biggest first, so the entries actually worth acting on are at the top.
+
+## The interface
+
+When [PyGObject/GTK3](https://pygobject.readthedocs.io/) is available (standard
+on SteamOS), the scan opens a native, resizable window with:
+
+- A real tree view — each game is a checkable group; its individual items nest
+  underneath. Sorting by any column only reorders within its own level, so a
+  game's items never scatter across the list the way a flat list would.
+- Tick a whole game or individual items, then **Open Folder(s)** or
+  **Delete Selected**.
+- An always-visible filter toolbar (Safety / Type / Drive dropdowns + a search
+  box) — no popups.
+- **Analysis** — a breakdown of the wasted space by type, by drive/location, by
+  safety category, and the biggest consumers.
+- **Open HTML Report** — a self-contained, shareable analysis page with charts.
+
+If GTK3 isn't available, it falls back to a `zenity`-based list with the same
+actions. Without a GUI at all, it prints a colored terminal report and offers
+`--terminal-nav`, an interactive prompt for opening or deleting entries by index.
 
 ## Usage
 
 ```bash
-./steamdeck-nonsteam-cleaner.sh                      # interactive scan + GUI (needs zenity)
-./steamdeck-nonsteam-cleaner.sh --no-api              # skip Steam Store API lookups
-./steamdeck-nonsteam-cleaner.sh --no-deep-scan        # skip full-drive scan for non-Steam remnants
+./steamdeck-nonsteam-cleaner.sh                      # scan + interactive UI
+./steamdeck-nonsteam-cleaner.sh --no-api              # skip Steam Store API lookups (offline-safe)
+./steamdeck-nonsteam-cleaner.sh --no-deep-scan        # skip the full-drive scan for non-Steam remnants
 ./steamdeck-nonsteam-cleaner.sh --safety=safe         # only report items marked "safe"
-./steamdeck-nonsteam-cleaner.sh --terminal-nav        # interactive terminal navigator
+./steamdeck-nonsteam-cleaner.sh --terminal-nav        # interactive terminal navigator, no GUI
 ./steamdeck-nonsteam-cleaner.sh --delete-safe         # delete everything marked "safe" (asks to confirm)
-./steamdeck-nonsteam-cleaner.sh --delete-safe --yes   # same, no confirmation prompt
+./steamdeck-nonsteam-cleaner.sh --delete-safe --yes   # same, no confirmation prompt (for scripting)
 ./steamdeck-nonsteam-cleaner.sh --debug               # verbose logging
 ```
 
 Full flag list: `./steamdeck-nonsteam-cleaner.sh --help`
 
-## GUI
+## Safety model
 
-When `zenity` is available, the scan opens an interactive list with checkboxes,
-inline filter buttons (safety / type / drive, tap to cycle), a space-usage
-analysis view (by type, by location, by safety, biggest games), and buttons to
-open a result's folder or delete the checked items. Deletions go to the desktop
-Trash when possible, so they're recoverable.
-
-Without a GUI it falls back to a colored terminal report plus an optional
-interactive navigator (`--terminal-nav`) for opening or deleting entries by index.
-
-## Safety
-
-- Nothing is ever deleted by default — only scanned and reported.
-- Every result is labeled Safe / Caution / Verify / Info, based on whether it can
-  hold save data or is still in active use.
-- Deletion (however triggered) is restricted to paths inside a recognized Steam
-  library, the Steam install itself, or its cache directories — never anywhere else.
-- Deletions use `gio trash` when available, falling back to permanent removal only
-  if it isn't installed.
+- **Nothing is ever deleted by default** — a run with no flags only scans and
+  reports.
+- Every result carries a category:
+  - ✅ **Safe** — purely rebuildable data (caches, shader files); zero risk.
+  - ⚠️ **Caution** — may hold save data; check first.
+  - 🔍 **Verify** — leftover game files; confirm before removing.
+  - ℹ️ **Info** — an active non-Steam game; not orphaned, shown for visibility only.
+- Deletion, however it's triggered, is restricted to paths inside a recognized
+  Steam library, the Steam install itself, or its cache directories — never
+  anywhere else on disk.
+- Deletions go through `gio trash` when available, so they land in the desktop
+  Trash and can be recovered; it only falls back to permanent removal if `gio`
+  isn't installed.
+- `--delete-safe` only ever touches items marked **Safe**, and still asks for a
+  typed confirmation unless `--yes` is also passed.
 
 ## Requirements
 
-- `bash`, `python3` (for `shortcuts.vdf` and `appinfo.vdf` parsing)
-- `zenity` (optional, for the GUI — falls back to terminal-only otherwise)
-- `curl` (optional, only needed for Steam Store API name lookups)
+- `bash`, `python3` (for `shortcuts.vdf` / `appinfo.vdf` parsing and the GTK UI)
+- `PyGObject` (GTK3 bindings) — optional, gives the native grouped tree view;
+  pre-installed on SteamOS
+- `zenity` — optional, used for dialogs and as the UI fallback without GTK3
+- `curl` — optional, only needed for Steam Store API name lookups
+
+Reports are saved next to the script as `reports/nonsteam_cleaner_<timestamp>.txt`
+(plain text) and a matching `.html` analysis page.
 
 ## License
 

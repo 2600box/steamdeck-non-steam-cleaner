@@ -28,7 +28,7 @@
 ##      GLOBAL VARIABLES
 #########################################
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 APP_NAME="Steamdeck NonSteam Cleaner"
 
 # Main Steam path (symlink to ~/.local/share/Steam in the main app, vroup them ny m)
@@ -42,6 +42,9 @@ PYHELPER="$TMPDIR_SGF/parse_shortcuts.py"   # Python binary VDF parser
 APPINFOPY="$TMPDIR_SGF/parse_appinfo.py"    # Python appcache/appinfo.vdf parser
 APPINFO_TSV="$TMPDIR_SGF/appinfo_names.tsv" # AppID<TAB>Name from appinfo.vdf
 HTMLGEN="$TMPDIR_SGF/gen_html.py"           # Python HTML analysis generator
+GTKLISTPY="$TMPDIR_SGF/grouped_list.py"     # Python/GTK3 grouped interactive list
+GTK_ROWS_TSV="$TMPDIR_SGF/gtk_rows.tsv"     # Rows fed to the GTK list each redraw
+GTK_ACTION_OUT="$TMPDIR_SGF/gtk_action.txt" # Action + selected paths read back from it
 RESULTS_TSV="$TMPDIR_SGF/results.tsv"       # Scan results for HTML generator
 REPORT_TMP="$TMPDIR_SGF/report.txt"         # Plain-text report buffer
 
@@ -359,7 +362,7 @@ function fLanguage() {
     lLIB_HEADER="LIBRARY"
     lSUMMARY_HINT="(from prefix)"
     lOPEN_DIR="Open Directory"
-    lGUI_HINT="Tick the checkbox on any row (tap it directly), then press <b>Continue</b> to open or delete it.\nRows are grouped per game, biggest game first — tick a whole group to clear a game's entire footprint."
+    lGUI_HINT="Tick the checkbox on any row (tap it directly), then press <b>Continue</b> to open or delete it.\nRows are grouped per game under a ▶ header, biggest game first — tick every row in a group to clear that game's entire footprint."
     lOPEN_HTML="Open HTML Report"
     lHTML_REPORT="HTML Analysis Report"
     lBROWSER_SELECT="Select Browser"
@@ -462,12 +465,14 @@ function fStopKeepOnTop() {
 }
 
 PROGRESS_FD_OPEN=""
+PROGRESS_ZENITY_PID=""
 function fStartProgressDialog() {
     [ "$ZENITY_AVAILABLE" -eq 1 ] || return
     local fifo="$TMPDIR_SGF/progress.fifo"
     mkfifo "$fifo" 2>/dev/null || return
     ( zenity --modal --progress --pulsate --no-cancel --title="$lTITLE" \
         --text="$lSCANNING" --width=420 < "$fifo" 2>/dev/null ) &
+    PROGRESS_ZENITY_PID=$!
     # Ignore SIGPIPE: if the user closes the dialog window, writes below would
     # otherwise kill this whole script the next time fStatus tries to write to it.
     trap '' PIPE
@@ -477,8 +482,20 @@ function fStartProgressDialog() {
 
 function fStopProgressDialog() {
     [ -n "$PROGRESS_FD_OPEN" ] || return
-    exec 9>&-   # closing the FIFO's write end sends zenity EOF, which closes it
+    exec 9>&-   # closing the FIFO's write end sends zenity EOF, which normally closes it
     PROGRESS_FD_OPEN=""
+    # Fallback: don't trust EOF-on-stdin alone. If zenity is slow to notice, or the
+    # window survives some other way, explicitly kill it after a short grace period
+    # so a scan can never leave an orphaned progress dialog on screen.
+    if [ -n "$PROGRESS_ZENITY_PID" ]; then
+        local _n=0
+        while [ "$_n" -lt 10 ] && kill -0 "$PROGRESS_ZENITY_PID" 2>/dev/null; do
+            sleep 0.2
+            _n=$((_n + 1))
+        done
+        kill "$PROGRESS_ZENITY_PID" 2>/dev/null
+        PROGRESS_ZENITY_PID=""
+    fi
 }
 
 
@@ -830,6 +847,356 @@ if __name__ == '__main__':
     print(f"[appinfo] {len(found)} names", file=sys.stderr)
 PYEOF
     chmod +x "$APPINFOPY"
+}
+
+# Write the grouped, sortable, checkable Python/GTK3 list to $GTKLISTPY.
+# This replaces the flat zenity --list for the interactive view: zenity has no
+# tree/group widget, so column-sort there reorders every row including a
+# game's items, scattering them across the list. A Gtk.TreeStore sorts
+# siblings within their own level only, so a game stays intact under its own
+# header no matter which column is sorted. Used only when PyGObject/GTK3 is
+# available (see fCheckGtkAvailable); falls back to fShowGUI_Zenity otherwise.
+function fSetupGtkListHelper() {
+    cat > "$GTKLISTPY" << 'PYEOF'
+#!/usr/bin/env python3
+"""Grouped, checkable, sortable remnant list — replaces zenity --list for the main
+interactive view. Games are real parent rows in a Gtk.TreeStore; remnants are real
+child rows. GTK sorts siblings within their own level only, so clicking a column
+header re-sorts games among themselves and items within a game among themselves —
+it can never scatter a game's items across the list the way a flat zenity list did.
+
+Input: a TSV file, one line per remnant:
+    group_key<TAB>group_label<TAB>type_label<TAB>safety_label<TAB>size_kb<TAB>size_human<TAB>library<TAB>path
+
+Output: written to the path given as argv[2] when the window closes:
+    line 1: ACTION (OPEN, DELETE, ANALYSIS, HTML, or CANCEL)
+    following lines: one selected path per line
+"""
+import sys
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Pango
+
+COL_CHECK, COL_GROUP, COL_TYPE, COL_SAFETY, COL_SIZE_KB, COL_SIZE_H, COL_LIB, COL_PATH, COL_ISGROUP, COL_KEY = range(10)
+
+
+def human_size(kb):
+    kb = int(kb)
+    if kb >= 1073741824: return f"{kb/1073741824:.2f} TB"
+    if kb >= 1048576:    return f"{kb/1048576:.2f} GB"
+    if kb >= 1024:       return f"{kb/1024:.1f} MB"
+    return f"{kb} KB"
+
+
+def load_rows(path):
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 8:
+                continue
+            key, glabel, tlabel, slabel, kb, sizeh, lib, p = parts[:8]
+            try:
+                kb = int(kb)
+            except ValueError:
+                kb = 0
+            rows.append(dict(key=key, glabel=glabel, tlabel=tlabel, slabel=slabel,
+                              kb=kb, sizeh=sizeh, lib=lib, path=p))
+    return rows
+
+
+class App:
+    def __init__(self, rows, out_path, title, subtitle=""):
+        self.rows = rows
+        self.out_path = out_path
+        self.win = Gtk.Window(title=title)
+        self.win.set_default_size(1180, 700)
+        self.win.connect("destroy", self.on_cancel)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_border_width(8)
+        self.win.add(outer)
+
+        hint = Gtk.Label(xalign=0)
+        hint.set_markup("Tick items or a whole game, then pick an action below. "
+                         "Click a column header to sort — a game's items stay grouped under it.")
+        hint.set_line_wrap(True)
+        outer.pack_start(hint, False, False, 0)
+
+        if subtitle:
+            sub = Gtk.Label(xalign=0)
+            sub.set_markup(subtitle)
+            outer.pack_start(sub, False, False, 0)
+
+        # --- filter toolbar ---
+        filt_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        outer.pack_start(filt_box, False, False, 0)
+
+        self.safety_combo = self._make_filter_combo(
+            filt_box, "Safety", sorted({r["slabel"] for r in rows}))
+        self.type_combo = self._make_filter_combo(
+            filt_box, "Type", sorted({r["tlabel"] for r in rows}))
+        self.lib_combo = self._make_filter_combo(
+            filt_box, "Drive", sorted({r["lib"] for r in rows}))
+
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_placeholder_text("Search name or path…")
+        self.search_entry.connect("search-changed", lambda w: self.rebuild())
+        filt_box.pack_start(self.search_entry, True, True, 0)
+
+        clear_btn = Gtk.Button(label="✕ Clear filters")
+        clear_btn.connect("clicked", self.on_clear_filters)
+        filt_box.pack_start(clear_btn, False, False, 0)
+
+        self.summary_label = Gtk.Label(xalign=0)
+        outer.pack_start(self.summary_label, False, False, 0)
+
+        # --- tree view ---
+        self.store = Gtk.TreeStore(bool, str, str, str, int, str, str, str, bool, str)
+        self.filtered_store = self.store.filter_new()
+        self.filtered_store.set_visible_func(self.row_visible)
+        self.sorted_store = Gtk.TreeModelSort(model=self.filtered_store)
+
+        self.tree = Gtk.TreeView(model=self.sorted_store)
+        self.tree.set_headers_clickable(True)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroller.add(self.tree)
+        outer.pack_start(scroller, True, True, 0)
+
+        toggle = Gtk.CellRendererToggle()
+        toggle.connect("toggled", self.on_toggle)
+        col = Gtk.TreeViewColumn("✓", toggle, active=COL_CHECK)
+        col.set_sort_column_id(COL_CHECK)
+        self.tree.append_column(col)
+
+        self._add_text_col("Game / Item", COL_GROUP, 320, expand=True, bold_group=True)
+        self._add_text_col("Type", COL_TYPE, 160)
+        self._add_text_col("Safety", COL_SAFETY, 110)
+        self._add_size_col("Size", COL_SIZE_KB, COL_SIZE_H, 100)
+        self._add_text_col("Drive", COL_LIB, 130)
+        self._add_text_col("Path", COL_PATH, 260)
+
+        # --- action buttons ---
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        outer.pack_start(btn_box, False, False, 0)
+
+        exit_btn = Gtk.Button(label="Exit")
+        exit_btn.connect("clicked", self.on_cancel)
+        btn_box.pack_start(exit_btn, False, False, 0)
+
+        open_btn = Gtk.Button(label="📂 Open Folder(s)")
+        open_btn.connect("clicked", lambda w: self.finish("OPEN"))
+        btn_box.pack_start(open_btn, False, False, 0)
+
+        analysis_btn = Gtk.Button(label="📊 Analysis")
+        analysis_btn.connect("clicked", lambda w: self.finish("ANALYSIS"))
+        btn_box.pack_start(analysis_btn, False, False, 0)
+
+        html_btn = Gtk.Button(label="🌐 Open HTML Report")
+        html_btn.connect("clicked", lambda w: self.finish("HTML"))
+        btn_box.pack_start(html_btn, False, False, 0)
+
+        del_btn = Gtk.Button(label="🗑 Delete Selected")
+        del_btn.connect("clicked", lambda w: self.finish("DELETE"))
+        btn_box.pack_end(del_btn, False, False, 0)
+
+        self.populate()
+        self.win.show_all()
+
+    def _make_filter_combo(self, box, label_text, values):
+        box.pack_start(Gtk.Label(label=label_text), False, False, 0)
+        combo = Gtk.ComboBoxText()
+        combo.append_text("all")
+        for v in values:
+            combo.append_text(v)
+        combo.set_active(0)
+        combo.connect("changed", lambda w: self.rebuild())
+        box.pack_start(combo, False, False, 0)
+        return combo
+
+    def _add_text_col(self, title, col_id, width, expand=False, bold_group=False):
+        renderer = Gtk.CellRendererText()
+        renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
+        col = Gtk.TreeViewColumn(title, renderer, text=col_id)
+        if bold_group:
+            col.set_cell_data_func(renderer, self._group_bold_func, col_id)
+        col.set_resizable(True)
+        col.set_min_width(width)
+        col.set_expand(expand)
+        col.set_sort_column_id(col_id)
+        self.tree.append_column(col)
+
+    def _group_bold_func(self, column, cell, model, it, col_id):
+        is_group = model.get_value(it, COL_ISGROUP)
+        cell.set_property("weight", 700 if is_group else 400)
+        cell.set_property("text", model.get_value(it, col_id))
+
+    def _add_size_col(self, title, kb_col, h_col, width):
+        renderer = Gtk.CellRendererText()
+        renderer.set_property("xalign", 1.0)
+        col = Gtk.TreeViewColumn(title, renderer, text=h_col)
+        col.set_resizable(True)
+        col.set_min_width(width)
+        col.set_sort_column_id(kb_col)
+        self.tree.append_column(col)
+
+    def on_clear_filters(self, *_):
+        self.safety_combo.set_active(0)
+        self.type_combo.set_active(0)
+        self.lib_combo.set_active(0)
+        self.search_entry.set_text("")
+        self.rebuild()
+
+    def row_visible(self, model, it, _data):
+        if model.get_value(it, COL_ISGROUP):
+            return True  # visibility of group rows is handled by having 0 visible children -> hidden via child check below
+        s = self._combo_val(self.safety_combo)
+        t = self._combo_val(self.type_combo)
+        d = self._combo_val(self.lib_combo)
+        q = self.search_entry.get_text().strip().lower()
+        if s != "all" and model.get_value(it, COL_SAFETY) != s:
+            return False
+        if t != "all" and model.get_value(it, COL_TYPE) != t:
+            return False
+        if d != "all" and model.get_value(it, COL_LIB) != d:
+            return False
+        if q:
+            hay = (model.get_value(it, COL_GROUP) + " " + model.get_value(it, COL_PATH)).lower()
+            if q not in hay:
+                return False
+        return True
+
+    @staticmethod
+    def _combo_val(combo):
+        return combo.get_active_text() or "all"
+
+    def rebuild(self):
+        self.filtered_store.refilter()
+        self.update_summary()
+
+    def update_summary(self):
+        total = 0
+        count = 0
+
+        def walk(model, it):
+            nonlocal total, count
+            while it is not None:
+                if not model.get_value(it, COL_ISGROUP):
+                    total += model.get_value(it, COL_SIZE_KB)
+                    count += 1
+                child = model.iter_children(it)
+                if child is not None:
+                    walk(model, child)
+                it = model.iter_next(it)
+
+        walk(self.filtered_store, self.filtered_store.get_iter_first())
+        self.summary_label.set_markup(f"<b>{count}</b> items shown · <b>{human_size(total)}</b>")
+
+    def populate(self):
+        groups = {}
+        order = []
+        for r in self.rows:
+            if r["key"] not in groups:
+                groups[r["key"]] = []
+                order.append(r["key"])
+            groups[r["key"]].append(r)
+
+        for key in order:
+            items = groups[key]
+            gkb = sum(i["kb"] for i in items)
+            glabel = items[0]["glabel"]
+            if len(items) > 1:
+                label = f"{glabel}  ·  {len(items)} items, {human_size(gkb)}"
+                parent = self.store.append(None, [False, label, "", "", gkb, human_size(gkb), "", "", True, key])
+                for i in items:
+                    self.store.append(parent, [False, i["glabel"], i["tlabel"], i["slabel"],
+                                                i["kb"], i["sizeh"], i["lib"], i["path"], False, key])
+            else:
+                i = items[0]
+                self.store.append(None, [False, i["glabel"], i["tlabel"], i["slabel"],
+                                          i["kb"], i["sizeh"], i["lib"], i["path"], False, key])
+        self.tree.expand_all()
+        self.update_summary()
+
+    def on_toggle(self, renderer, sorted_path):
+        s_it = self.sorted_store.get_iter(sorted_path)
+        f_it = self.sorted_store.convert_iter_to_child_iter(s_it)
+        store_it = self.filtered_store.convert_iter_to_child_iter(f_it)
+        new_val = not self.store.get_value(store_it, COL_CHECK)
+        self.store.set_value(store_it, COL_CHECK, new_val)
+        # Propagate to children (checking/unchecking a game checks/unchecks every item)
+        child = self.store.iter_children(store_it)
+        while child is not None:
+            self.store.set_value(child, COL_CHECK, new_val)
+            child = self.store.iter_next(child)
+        # Reflect partial/full selection on the parent when a child is toggled directly
+        parent = self.store.iter_parent(store_it)
+        if parent is not None:
+            self._sync_parent_state(parent)
+        self.update_summary()
+
+    def _sync_parent_state(self, parent):
+        total = 0
+        checked = 0
+        child = self.store.iter_children(parent)
+        while child is not None:
+            total += 1
+            if self.store.get_value(child, COL_CHECK):
+                checked += 1
+            child = self.store.iter_next(child)
+        self.store.set_value(parent, COL_CHECK, checked == total and total > 0)
+
+    def collect_checked_paths(self):
+        paths = []
+
+        def walk(it):
+            while it is not None:
+                if not self.store.get_value(it, COL_ISGROUP) and self.store.get_value(it, COL_CHECK):
+                    paths.append(self.store.get_value(it, COL_PATH))
+                child = self.store.iter_children(it)
+                if child is not None:
+                    walk(child)
+                it = self.store.iter_next(it)
+
+        walk(self.store.get_iter_first())
+        return paths
+
+    def finish(self, action):
+        paths = self.collect_checked_paths()
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            f.write(action + "\n")
+            for p in paths:
+                f.write(p + "\n")
+        self.done = True
+        self.win.destroy()
+        Gtk.main_quit()
+
+    def on_cancel(self, *_):
+        # win.destroy() from finish() also fires this "destroy" signal handler,
+        # so without the flag a completed OPEN/DELETE action would immediately
+        # get overwritten back to CANCEL by this same handler.
+        if getattr(self, "done", False):
+            return
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            f.write("CANCEL\n")
+        Gtk.main_quit()
+
+
+def main():
+    if len(sys.argv) < 4:
+        print(f"Usage: {sys.argv[0]} <rows.tsv> <out.txt> <title> [subtitle]", file=sys.stderr)
+        sys.exit(1)
+    rows = load_rows(sys.argv[1])
+    subtitle = sys.argv[4] if len(sys.argv) > 4 else ""
+    App(rows, sys.argv[2], sys.argv[3], subtitle)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+    chmod +x "$GTKLISTPY"
 }
 
 # Merge appinfo.vdf names into NAME_MAP_ARR without overwriting ACF/shortcut names
@@ -2697,6 +3064,11 @@ function fCycleValue() {
     printf '%s' "${vals[0]}"
 }
 
+# Prefix used for a group-header row's placeholder path. Real paths always start
+# with "/", so this can never collide with one — checking a header row is
+# therefore harmless: it never resolves to an entry in PATH_TO_IDX.
+GUI_GROUP_HEADER_MARK="##GROUP_HEADER##"
+
 # --- GUI filter state (applies to the interactive list only, never to the report) ---
 GUI_F_SAFETY="all"
 GUI_F_TYPE="all"
@@ -2808,7 +3180,169 @@ function fShowAnalysisDialog() {
         "${rows[@]}" >/dev/null 2>&1
 }
 
+
+# Detect whether PyGObject/GTK3 is usable. Checked once at startup; if it fails for
+# any reason (not installed, broken install, no display) the script transparently
+# falls back to fShowGUI_Zenity, which is fully self-contained and always works
+# whenever zenity itself does.
+GTK_LIST_AVAILABLE=0
+function fCheckGtkAvailable() {
+    [ "$PYTHON_AVAILABLE" -eq 1 ] || return
+    python3 -c "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" \
+        >/dev/null 2>&1 && GTK_LIST_AVAILABLE=1
+    [ -n "$DEBUG" ] && echo "[log] GTK3 list UI available: $GTK_LIST_AVAILABLE"
+}
+
+# Interactive view backed by the real Gtk.TreeStore list (see fSetupGtkListHelper).
+# Mirrors fShowGUI_Zenity's action flow (open / delete / analysis / HTML report) but
+# delegates all grouping, sorting, checkbox propagation, and filtering to the GTK
+# widget itself, since it does all of that correctly and natively.
+function fShowGUI_GTK() {
+    if [ "$TOTAL_REMNANTS" -eq 0 ]; then
+        [ "$ZENITY_AVAILABLE" -eq 1 ] && zenity --modal --info --no-markup --title="$lTITLE" \
+            --text="$lDONE\n\n$lNO_REMNANTS" --width=380 --height=100 2>/dev/null
+        return
+    fi
+
+    while true; do
+        : > "$GTK_ROWS_TSV"
+        declare -A PATH_TO_IDX
+        local idx live_count=0 reclaimable_bytes=0 nonsteam_count=0
+        for (( idx=0; idx < TOTAL_REMNANTS; idx++ )); do
+            [ "${RES_REMOVED[$idx]}" = "1" ] && continue
+            local rtype="${RES_TYPE[$idx]}"
+            local rsafety="${TYPE_SAFETY[$rtype]:-unknown}"
+            [ "$rtype" = "nonsteam_active" ] && nonsteam_count=$((nonsteam_count + 1))
+            [ "$rsafety" != "info" ] && reclaimable_bytes=$((reclaimable_bytes + RES_BYTES[idx]))
+
+            local gk gl lib
+            gk=$(fGroupKey "${RES_NAME[$idx]}"); [ -z "$gk" ] && gk="(unnamed)"
+            gl=$(fBaseName "${RES_NAME[$idx]}"); [ -z "$gl" ] && gl="$lUNKNOWN"
+            lib="${RES_LIBRARY[$idx]%%|*}"; lib=$(fTrim "$lib")
+
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$gk" "$gl" "${TYPE_LABEL[$rtype]:-$rtype}" "${SAFETY_BADGE[$rsafety]:-$rsafety}" \
+                "${RES_BYTES[$idx]}" "${RES_SIZE[$idx]}" "$lib" "${RES_PATH[$idx]}" >> "$GTK_ROWS_TSV"
+            PATH_TO_IDX["${RES_PATH[$idx]}"]=$idx
+            live_count=$((live_count + 1))
+        done
+
+        if [ "$live_count" -eq 0 ]; then
+            unset PATH_TO_IDX
+            [ "$ZENITY_AVAILABLE" -eq 1 ] && zenity --modal --info --no-markup --title="$lTITLE" \
+                --text="$lDONE\n\n$lNO_REMNANTS" --width=380 --height=100 2>/dev/null
+            break
+        fi
+
+        local subtitle
+        subtitle="<b>$live_count</b> items total · <b>$(fHumanSize "$reclaimable_bytes")</b> reclaimable"
+        [ "$nonsteam_count" -gt 0 ] && subtitle+="  ·  $lNONSTEAM_FOUND <b>$nonsteam_count</b>"
+        [ "$FREED_BYTES" -gt 0 ] && subtitle+="  ·  $lFREED_LABEL <b>$(fHumanSize "$FREED_BYTES")</b>"
+
+        : > "$GTK_ACTION_OUT"
+        python3 "$GTKLISTPY" "$GTK_ROWS_TSV" "$GTK_ACTION_OUT" "$lTITLE" "$subtitle" 2>/dev/null
+
+        local action=""
+        local -a out_paths=()
+        if [ -s "$GTK_ACTION_OUT" ]; then
+            local _first=1 _line
+            while IFS= read -r _line; do
+                if [ "$_first" -eq 1 ]; then action="$_line"; _first=0
+                else [ -n "$_line" ] && out_paths+=("$_line"); fi
+            done < "$GTK_ACTION_OUT"
+        fi
+        [ -n "$DEBUG" ] && echo "[log] gtk action=$action paths=${#out_paths[@]}"
+
+        if [ -z "$action" ] || [ "$action" = "CANCEL" ]; then
+            unset PATH_TO_IDX
+            break
+        fi
+
+        if [ "$action" = "ANALYSIS" ]; then
+            unset PATH_TO_IDX
+            fShowAnalysisDialog
+            continue
+        fi
+        if [ "$action" = "HTML" ]; then
+            unset PATH_TO_IDX
+            fShowHTMLReport
+            continue
+        fi
+
+        local -a sel_idxs=()
+        local p i
+        for p in "${out_paths[@]}"; do
+            i="${PATH_TO_IDX[$p]}"
+            [ -n "$i" ] && sel_idxs+=("$i")
+        done
+        unset PATH_TO_IDX
+
+        [ "${#sel_idxs[@]}" -eq 0 ] && continue
+
+        if [ "$action" = "OPEN" ]; then
+            local failed_paths=""
+            for i in "${sel_idxs[@]}"; do
+                fOpenPath "${RES_PATH[$i]}" || failed_paths+="\n$(fPangoEscape "${RES_PATH[$i]}")"
+            done
+            [ -n "$failed_paths" ] && [ "$ZENITY_AVAILABLE" -eq 1 ] && zenity --modal --error \
+                --title="$lTITLE" --text="$lOPEN_FAILED$failed_paths" --width=480 2>/dev/null
+            continue
+        fi
+
+        if [ "$action" = "DELETE" ]; then
+            local sel_kb=0
+            for i in "${sel_idxs[@]}"; do sel_kb=$((sel_kb + RES_BYTES[i])); done
+
+            local preview="" shown=0
+            for i in "${sel_idxs[@]}"; do
+                if [ "$shown" -lt 8 ]; then
+                    preview+="   • $(fPangoEscape "${RES_NAME[$i]}")  <i>(${RES_SIZE[$i]})</i>\n"
+                    shown=$((shown + 1))
+                fi
+            done
+            [ "${#sel_idxs[@]}" -gt 8 ] && preview+="   • …and $(( ${#sel_idxs[@]} - 8 )) more\n"
+
+            # Deletion requires an explicit positive confirmation. Default to refused
+            # (proceed=1) rather than allowed, so that if zenity is ever unavailable
+            # here (GTK list present but zenity missing — unlikely on SteamOS since
+            # both ship together, but not guaranteed) the DELETE action is silently
+            # dropped instead of running with no confirmation step at all.
+            local proceed=1
+            if [ "$ZENITY_AVAILABLE" -eq 1 ]; then
+                local confirm_text
+                confirm_text="Delete <b>${#sel_idxs[@]}</b> item(s) and free <b>$(fHumanSize "$sel_kb")</b>?\n\n${preview}\n"
+                confirm_text+="They are moved to the Trash where possible, so this can be undone."
+                zenity --modal --question --title="$lDELETE_CONFIRM_TITLE" --text="$confirm_text" \
+                    --ok-label="$lDELETE_SELECTED" --cancel-label="$lBACK" --width=470 2>/dev/null
+                proceed=$?
+            else
+                echo "[WARN] zenity unavailable — cannot confirm deletion, skipping." >&2
+            fi
+            if [ "$proceed" -eq 0 ]; then
+                local ok=0 fail=0
+                for i in "${sel_idxs[@]}"; do
+                    if fDeleteResultEntry "$i"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
+                done
+                if [ "$ZENITY_AVAILABLE" -eq 1 ]; then
+                    local done_text="✅ Deleted <b>$ok</b> item(s).\n$lFREED_LABEL <b>$(fHumanSize "$FREED_BYTES")</b>"
+                    [ "$fail" -gt 0 ] && done_text+="\n\n⚠️ $fail item(s) could not be removed."
+                    zenity --modal --info --title="$lDELETE_DONE_TITLE" --text="$done_text" --width=400 2>/dev/null
+                fi
+            fi
+        fi
+    done
+}
+
+# Dispatcher: use the real grouped GTK list when available, otherwise fall back to
+# the flat zenity list (still functional, just without persistent visual grouping).
 function fShowGUI() {
+    if [ "$GTK_LIST_AVAILABLE" -eq 1 ]; then
+        fShowGUI_GTK
+    else
+        fShowGUI_Zenity
+    fi
+}
+function fShowGUI_Zenity() {
     [ "$ZENITY_AVAILABLE" -ne 1 ] && return
 
     if [ "$TOTAL_REMNANTS" -eq 0 ]; then
@@ -2893,14 +3427,27 @@ function fShowGUI() {
             [ -z "$game_name" ] && game_name=$(fBaseName "${RES_NAME[$idx]}")
             [ -z "$game_name" ] && game_name="$lUNKNOWN"
 
-            if [ -z "${_gseen[$_rk]}" ]; then
-                _gseen[$_rk]=1
-                if [ "${_gcount[$_rk]:-1}" -gt 1 ]; then
-                    game_name="$game_name  ·  ${_gcount[$_rk]} items, $(fHumanSize "${_gb[$_rk]:-0}")"
-                fi
-            else
-                game_name="        ↳"
+            # zenity's --list has no real group/tree widget — every row is an
+            # independent, fully-detailed, individually-checkable line no matter
+            # what's in it, so a marker in one column reads as just another item,
+            # not a group. A dedicated header row ahead of the group (with every
+            # OTHER column dashed out) is the only way inside a flat list to make
+            # a group visually distinct from its members. Each item row still
+            # carries the plain game name, so the group is identifiable even
+            # without the header in view (e.g. after scrolling).
+            if [ -z "${_gseen[$_rk]}" ] && [ "${_gcount[$_rk]:-1}" -gt 1 ]; then
+                GUI_LIST+=(
+                    "FALSE"
+                    "▶ $game_name  •  ${_gcount[$_rk]} items, $(fHumanSize "${_gb[$_rk]:-0}")"
+                    "──────────"
+                    "──────────"
+                    "──────────"
+                    "──────────"
+                    "──────────"
+                    "$GUI_GROUP_HEADER_MARK$_rk"
+                )
             fi
+            _gseen[$_rk]=1
 
             GUI_LIST+=(
                 "FALSE"
@@ -4035,11 +4582,13 @@ fStartKeepOnTop
 # right before the results are printed/shown.
 fStartProgressDialog
 
-# 4. Python helpers (shortcuts.vdf parser + HTML analysis generator)
+# 4. Python helpers (shortcuts.vdf parser + HTML analysis generator + grouped GTK list)
 if [ "$PYTHON_AVAILABLE" -eq 1 ]; then
     fSetupPythonHelper
     fSetupAppInfoHelper
     fSetupHTMLGen
+    fCheckGtkAvailable
+    [ "$GTK_LIST_AVAILABLE" -eq 1 ] && fSetupGtkListHelper
 fi
 
 # 5. Discover all active Steam libraries
