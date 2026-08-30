@@ -91,6 +91,18 @@ actions. Without a GUI at all, it prints a colored terminal report and offers
 
 Full flag list: `./steamdeck-nonsteam-cleaner.sh --help`
 
+### Desktop launcher (optional)
+
+`steamdeck-nonsteam-cleaner.desktop` is included for Steam Deck Desktop Mode. Edit
+its `Exec=` line to the actual path of `steamdeck-nonsteam-cleaner.sh` on your
+system, then make it executable:
+
+```bash
+chmod +x steamdeck-nonsteam-cleaner.desktop
+```
+
+Double-clicking it in Dolphin then runs the tool without a terminal window.
+
 ## Safety model
 
 - **Nothing is ever deleted by default** — a run with no flags only scans and

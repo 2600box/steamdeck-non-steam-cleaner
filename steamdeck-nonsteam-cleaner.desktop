@@ -1,0 +1,10 @@
+#!/usr/bin/env xdg-open
+[Desktop Entry]
+Type=Application
+Name=Steamdeck NonSteam Cleaner
+Comment=Find and clean orphaned Steam/non-Steam game data and reclaim disk space
+Exec=/home/deck/steamdeck-nonsteam-cleaner.sh
+Icon=edit-clear-all
+Terminal=false
+Categories=Utility;
+StartupNotify=false
