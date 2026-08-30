@@ -28,7 +28,7 @@
 ##      GLOBAL VARIABLES
 #########################################
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 APP_NAME="Steamdeck NonSteam Cleaner"
 
 # Main Steam path (symlink to ~/.local/share/Steam in the main app, vroup them ny m)
@@ -952,6 +952,7 @@ class App:
         outer.pack_start(self.summary_label, False, False, 0)
 
         # --- tree view ---
+        self.group_base_label = {}  # group key -> plain game name, no "N items" suffix
         self.store = Gtk.TreeStore(bool, str, str, str, int, str, str, str, bool, str)
         self.filtered_store = self.store.filter_new()
         self.filtered_store.set_visible_func(self.row_visible)
@@ -1050,7 +1051,18 @@ class App:
 
     def row_visible(self, model, it, _data):
         if model.get_value(it, COL_ISGROUP):
-            return True  # visibility of group rows is handled by having 0 visible children -> hidden via child check below
+            # A group has no type/safety of its own (those columns are blank on
+            # its row), so it must never be tested against the filters directly —
+            # it's visible exactly when at least one of its children still is.
+            child = model.iter_children(it)
+            while child is not None:
+                if self._leaf_visible(model, child):
+                    return True
+                child = model.iter_next(child)
+            return False
+        return self._leaf_visible(model, it)
+
+    def _leaf_visible(self, model, it):
         s = self._combo_val(self.safety_combo)
         t = self._combo_val(self.type_combo)
         d = self._combo_val(self.lib_combo)
@@ -1072,8 +1084,34 @@ class App:
         return combo.get_active_text() or "all"
 
     def rebuild(self):
+        self._refresh_group_labels()
         self.filtered_store.refilter()
         self.update_summary()
+
+    def _refresh_group_labels(self):
+        # A group's "N items, size" heading was fixed at populate() time and never
+        # reflected an active filter, so a group left showing only 1 of its 3 items
+        # still claimed "3 items" — worth just as much confusion as a group with no
+        # visible children at all. Recomputed here from only the children that
+        # currently pass the filter, every time the filter changes.
+        it = self.store.get_iter_first()
+        while it is not None:
+            if self.store.get_value(it, COL_ISGROUP):
+                key = self.store.get_value(it, COL_KEY)
+                base_label = self.group_base_label.get(key, self.store.get_value(it, COL_GROUP))
+                vis_count = 0
+                vis_kb = 0
+                child = self.store.iter_children(it)
+                while child is not None:
+                    if self._leaf_visible(self.store, child):
+                        vis_count += 1
+                        vis_kb += self.store.get_value(child, COL_SIZE_KB)
+                    child = self.store.iter_next(child)
+                label = f"{base_label}  ·  {vis_count} items, {human_size(vis_kb)}"
+                self.store.set_value(it, COL_GROUP, label)
+                self.store.set_value(it, COL_SIZE_KB, vis_kb)
+                self.store.set_value(it, COL_SIZE_H, human_size(vis_kb))
+            it = self.store.iter_next(it)
 
     def update_summary(self):
         total = 0
@@ -1107,6 +1145,7 @@ class App:
             gkb = sum(i["kb"] for i in items)
             glabel = items[0]["glabel"]
             if len(items) > 1:
+                self.group_base_label[key] = glabel
                 label = f"{glabel}  ·  {len(items)} items, {human_size(gkb)}"
                 parent = self.store.append(None, [False, label, "", "", gkb, human_size(gkb), "", "", True, key])
                 for i in items:
