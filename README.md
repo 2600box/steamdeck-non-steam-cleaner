@@ -8,6 +8,8 @@ or Epic Games title you actively play never gets flagged as junk.
 **Report-only by default.** It scans and shows you exactly what it found; nothing
 is deleted unless you explicitly ask for it.
 
+![Main view: games grouped with their leftover data, filters, and totals](screenshots/main-view.png)
+
 ## What it actually does
 
 Steam is bad at cleaning up after itself. Uninstalling a game routinely leaves
@@ -58,8 +60,13 @@ biggest first, so the entries actually worth acting on are at the top.
 
 ## The interface
 
+While scanning, a live progress dialog shows what's being checked — nothing sits
+there looking frozen:
+
+![Live scan progress dialog](screenshots/progress-dialog.png)
+
 When [PyGObject/GTK3](https://pygobject.readthedocs.io/) is available (standard
-on SteamOS), the scan opens a native, resizable window with:
+on SteamOS), the scan then opens a native, resizable window with:
 
 - A real tree view — each game is a checkable group; its individual items nest
   underneath. Sorting by any column only reorders within its own level, so a
@@ -69,12 +76,24 @@ on SteamOS), the scan opens a native, resizable window with:
 - An always-visible filter toolbar (Safety / Type / Drive dropdowns + a search
   box) — no popups.
 - **Analysis** — a breakdown of the wasted space by type, by drive/location, by
-  safety category, and the biggest consumers.
-- **Open HTML Report** — a self-contained, shareable analysis page with charts.
+  safety category, and the biggest consumers:
+
+  ![Space analysis dialog: totals by type and by drive](screenshots/analysis-dialog.png)
+
+- **Open HTML Report** — a self-contained, shareable analysis page with summary
+  cards, a per-game "not installed" table, and charts (see below).
 
 If GTK3 isn't available, it falls back to a `zenity`-based list with the same
 actions. Without a GUI at all, it prints a colored terminal report and offers
 `--terminal-nav`, an interactive prompt for opening or deleting entries by index.
+
+### HTML report
+
+`--no-api` or not, every scan also writes a self-contained HTML report next to
+the script — open it in any browser, or share it, no server needed:
+
+![HTML report: summary cards and games-not-installed table](screenshots/html-report-summary.png)
+![HTML report: space distribution charts by type and by drive](screenshots/html-report-charts.png)
 
 ## Usage
 
