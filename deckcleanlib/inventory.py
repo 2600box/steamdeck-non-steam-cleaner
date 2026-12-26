@@ -1,11 +1,12 @@
 """Build the shortcut/storage graph and explain live and orphan ownership."""
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import re
 import stat
 
-from .fs import mounts
+from .fs import DIRECTORY, Refusal, directory, inode, mount_id, mounts
 from .launch import inspect_launch, real, reference_paths
 from .prefix import prefix_profile
 from .steam import gameid
@@ -329,28 +330,37 @@ class Meter:
         entries = {}
         errors = []
 
-        def walk(path, device):
+        def walk(parent, name, path, device, filesystem):
             try:
-                st = path.lstat()
+                st = os.stat(name, dir_fd=parent, follow_symlinks=False)
                 if st.st_dev != device or path in self.mounts:
                     errors.append(f"Skipped mount: {path}")
                     return
                 key = st.st_dev, st.st_ino
                 if stat.S_ISDIR(st.st_mode):
-                    entries[key] = (st, None)
-                    for child in path.iterdir():
-                        walk(child, device)
+                    child = os.open(name, DIRECTORY, dir_fd=parent)
+                    try:
+                        if inode(os.fstat(child)) != inode(st) or mount_id(child) != filesystem:
+                            errors.append(f"Skipped changed directory or mount: {path}")
+                            return
+                        entries[key] = (st, None)
+                        with os.scandir(child) as children:
+                            for entry in children:
+                                walk(child, entry.name, path / entry.name, device, filesystem)
+                    finally:
+                        os.close(child)
                 elif st.st_nlink == 1:
                     entries[key] = (st, None)
                 else:
                     entries.setdefault(key, (st, set()))[1].add(path)
-            except (OSError, RecursionError) as exc:
-                errors.append(str(exc))
+            except (OSError, Refusal, RecursionError) as exc:
+                errors.append(f"{path}: {exc}")
 
         try:
-            walk(root, root.lstat().st_dev)
-        except OSError as exc:
-            errors.append(str(exc))
+            with directory(root.parent) as parent:
+                walk(parent, root.name or ".", root, os.fstat(parent).st_dev, mount_id(parent))
+        except (OSError, Refusal) as exc:
+            errors.append(f"{root}: {exc}")
         self.cache[root] = entries, errors
         return entries, errors
 

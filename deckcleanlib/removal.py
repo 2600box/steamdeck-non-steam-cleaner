@@ -28,6 +28,8 @@ class Plan:
     parents: dict = field(default_factory=dict)
     prefix_profiles: dict = field(default_factory=dict)
     prefix_confirmations: set = field(default_factory=set)
+    user_data_confirmations: set = field(default_factory=set)
+    backup_reviewed: bool = True
 
     @property
     def executable(self):
@@ -37,7 +39,7 @@ class Plan:
     def token(self):
         return str(self.game.shortcut.appid) if self.game else "ORPHANS"
 
-    def review(self, selected):
+    def review(self, selected, *, backup=True):
         if not selected or len(set(selected)) != len(selected):
             raise Refusal("Select at least one distinct eligible entry.")
         allowed = {item.storage for item in self.assessments if item.reviewable}
@@ -48,6 +50,8 @@ class Plan:
         self.reviewed.clear()
         self.prefix_profiles.clear()
         self.prefix_confirmations.clear()
+        self.user_data_confirmations.clear()
+        unbacked = {}
         parents = {}
         reviewed = {}
         profiles = {}
@@ -57,13 +61,21 @@ class Plan:
             if storage.kind == "prefix":
                 profiles[storage] = self.inventory.profile(storage)
                 reviewed[storage.path] = saves.candidates(storage.path)
+                groups = saves.unbacked_user_data(profiles[storage],
+                                                  reviewed[storage.path][0] if backup else ())
+                if groups:
+                    unbacked[storage.path] = groups
         hits, unknown = self.processes(selected)
         self.parents = parents
         self.reviewed = reviewed
         self.prefix_profiles = profiles
         self.prefix_confirmations = {row.storage.path for row in self.assessments
                                      if row.prefix_confirmation and row.storage in selected}
+        self.backup_reviewed = backup
+        self.user_data_confirmations = set(unbacked)
         return {"prefix_confirmations": [str(path) for path in sorted(self.prefix_confirmations)],
+                "user_data_confirmations": [str(path) for path in sorted(self.user_data_confirmations)],
+                "unbacked_user_data": {str(path): groups for path, groups in unbacked.items()},
                 "paths": [str(item.path) for item in selected],
                 "size": measure([item.path for item in selected], mounted),
                 "save_candidates": {str(path): {"files": [item.relative for item in found],
@@ -174,11 +186,11 @@ def refresh(plan, selected, discover_again):
             raise Refusal(f"Storage identity changed: {storage.path}")
         assessment = fresh.assess(current, game)
         if not assessment.reviewable:
-            raise Refusal(f"Storage ownership or identity changed: {storage.path}")
+            raise Refusal(f"Storage ownership or identity changed: {storage.path}. Review a new plan.")
         if assessment.prefix_confirmation != (storage.path in plan.prefix_confirmations):
             raise Refusal(f"Whole-prefix confirmation requirements changed: {storage.path}")
         if storage in plan.prefix_profiles and fresh.profile(current) != plan.prefix_profiles[storage]:
-            raise Refusal(f"Installation evidence changed after review: {storage.path}")
+            raise Refusal(f"Installation evidence changed after review: {storage.path}. Review a new plan.")
     check_processes(plan, selected)
     return fresh
 
@@ -309,7 +321,7 @@ def remove_one(inventory, storage, planned_parent, mode, identifier, journal, jo
 
 
 def execute(plan, selected, discover_again, state, *, mode="trash", backup=True, backup_folder=None,
-            confirmed_prefixes=()):
+            confirmed_prefixes=(), acknowledged_user_data=()):
     """Execute previously reviewed targets; callers must obtain explicit confirmation."""
     if os.geteuid() == 0:
         raise Refusal("Run destructive operations as the deck user, without sudo.")
@@ -319,6 +331,10 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
         raise Refusal("Removal selection must match the reviewed plan.")
     if set(confirmed_prefixes) != plan.prefix_confirmations:
         raise Refusal("Whole-prefix removal requires explicit confirmation of each reviewed prefix path.")
+    if plan.reviewed and backup != plan.backup_reviewed:
+        raise Refusal("Save backup selection changed. Review the prefix again.")
+    if set(acknowledged_user_data) != plan.user_data_confirmations:
+        raise Refusal("User files outside the save backup require explicit acknowledgement for each prefix.")
     if plan.game:
         def order(item):
             if item.kind != "prefix":
@@ -352,7 +368,8 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
         identifier = uuid.uuid4().hex
         records = [{"path": str(item.path), "status": "pending"} for item in selected]
         data = {"schema_version": 1, "id": identifier, "started": timestamp(),
-                "mode": mode, "status": "in_progress", "targets": records, "backup": None}
+                "mode": mode, "status": "in_progress", "targets": records, "backup": None,
+                "acknowledged_user_data": [str(path) for path in sorted(plan.user_data_confirmations)]}
         state.journal(identifier, data)
         try:
             prefixes = list(plan.reviewed)

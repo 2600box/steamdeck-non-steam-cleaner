@@ -272,6 +272,8 @@ def game_data(inventory, game, meter, detailed=False):
                     found, warnings = saves.candidates(assessment.storage.path)
                     item["potential_save_files"] = [entry.relative for entry in found]
                     item["backup_logical_bytes"] = sum(entry.size for entry in found)
+                    item["unbacked_user_data"] = saves.unbacked_user_data(
+                        inventory.profile(assessment.storage), found)
                     item["save_warnings"] = warnings
                 except (OSError, Refusal, RecursionError) as exc:
                     item["save_warnings"] = [str(exc)]
@@ -327,6 +329,7 @@ def print_game(data):
         if "backup_logical_bytes" in row:
             say(f"  Backup candidates {len(row['potential_save_files'])} · "
                 f"{human(row['backup_logical_bytes'])} logical")
+        print_user_data(row.get("unbacked_user_data", ()))
         for warning in row.get("save_warnings", []):
             say(f"  {warning}")
     for warning in data["warnings"] + data["size"]["measurement_warnings"]:
@@ -360,8 +363,12 @@ def print_installation_profile(profile):
         say(f"  Installation  {installation['path']}")
         for evidence in installation["evidence"]:
             say(f"    {evidence}")
+    if profile["physical_user_file_count"]:
+        say(f"  Physical user or application data files  {profile['physical_user_file_count']}")
     for reason in profile["issues"]:
         say(f"  {reason}")
+    for warning in profile["skipped_links"]:
+        say(f"  {warning}")
 
 
 def list_games(inventory, args, meter):
@@ -403,6 +410,14 @@ def list_games(inventory, args, meter):
                   "complete": inventory.steam.complete}, print_games)
 
 
+def print_user_data(groups):
+    if groups:
+        say("Physical user files outside the proposed save backup")
+        for group in groups:
+            say(f"  {group['path']} · {group['files']} file(s) · "
+                f"{human(group['logical_bytes'])} logical · {human(group['allocated_bytes'])} allocated")
+
+
 def print_review(review, backup):
     say("Exact paths selected")
     for path in review["paths"]:
@@ -418,6 +433,8 @@ def print_review(review, backup):
     if review["save_candidates"]:
         say("Save discovery is heuristic. " + ("Verified backup required for detected files." if backup
                                                   else "Save backup is disabled. Save data may be lost."))
+    for groups in review["unbacked_user_data"].values():
+        print_user_data(groups)
     if review["running_pids"]:
         say(f"Associated processes are running  {review['running_pids']}")
     if review["unreadable_pids"]:
@@ -476,7 +493,7 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
             return 0
         defaults = [item.storage for item in plan.assessments if item.default and
                     (not args.flag("library") or item.storage.library == canonical(args.library))]
-        review = plan.review(defaults) if defaults else None
+        review = plan.review(defaults, backup=backup) if defaults else None
         data = {"game": inventory.shortcut_identifiers(plan.game), "storage": rows,
                 "mode": mode, "backup_saves": backup, "review": review, "complete": inventory.steam.complete,
                 "warnings": warnings}
@@ -503,7 +520,7 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
         if installers:
             say("Related installer shortcuts  " + ", ".join(installers))
     selected = selection(plan, rows, orphan)
-    review = plan.review(selected)
+    review = plan.review(selected, backup=backup)
     print_review(review, backup)
     if review["running_pids"] or review["unreadable_pids"]:
         raise Refusal("Close the game or associated launcher and resolve process access before retrying.")
@@ -526,13 +543,19 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
         if prompt(f"Type {token} to confirm this whole prefix, or q to cancel: ") != token:
             raise Cancelled("Removal cancelled.")
         confirmed_prefixes.append(path)
+    acknowledged_user_data = []
+    for path in sorted(plan.user_data_confirmations):
+        token = f"ACKNOWLEDGE USER DATA {safe(path)}"
+        if prompt(f"Type {token} to proceed with unbacked files, or q to cancel: ") != token:
+            raise Cancelled("Removal cancelled.")
+        acknowledged_user_data.append(path)
     token = f"{verb} {plan.token}"
     if prompt(f"Type {token} to confirm, or q to cancel: ") != token:
         raise Cancelled("Removal cancelled.")
     progress(args, "Revalidating metadata, processes and reviewed paths…")
     result = execute(plan, selected, refresh, state, mode=mode, backup=backup,
                      backup_folder=saves.backup_root(args.flag("backup_dir")),
-                     confirmed_prefixes=confirmed_prefixes)
+                     confirmed_prefixes=confirmed_prefixes, acknowledged_user_data=acknowledged_user_data)
     say(f"Operation {result['id']} · {result['status']}")
     for item in result["targets"]:
         say(f"  {item['status']}  {item['path']}")

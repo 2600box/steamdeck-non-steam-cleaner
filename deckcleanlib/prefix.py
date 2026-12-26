@@ -9,19 +9,45 @@ import stat
 
 from .fs import DIRECTORY, READ_FILE, Refusal, directory, mount_id
 
-# Only skip known runtime directories at their expected locations.
-DRIVE_RUNTIME = {"windows", "$recycle.bin", "system volume information", "openxr", "vrclient"}
+# Runtime contexts are used to interpret individual files. Every physical
+# directory is still walked, including the ones Proton normally symlinks.
 PROGRAM_FILES = {"program files", "program files (x86)"}
-PROGRAM_RUNTIME = {"common files", "internet explorer", "windows media player", "windows nt",
-                   "windows defender", "microsoft.net", "openxr", "vrclient"}
-STEAM_STUB = {"steam.exe", "steamclient.dll", "steamclient64.dll", "steamservice.exe",
+STEAM_STUB = {"steam.exe", "steam.dll", "steamclient.dll", "steamclient64.dll", "steamservice.exe",
               "gameoverlayrenderer.dll", "gameoverlayrenderer64.dll"}
-USER_CACHE = {"temp", "cache", "caches", "code cache", "gpucache", "crashdumps", "packages", "microsoft"}
+WINDOWS_CORE = {("windows",), ("windows", "system32"), ("windows", "syswow64"),
+                ("windows", "system"), ("windows", "command")}
+WINDOWS_EXE = {
+    "attrib", "certutil", "cmd", "conhost", "control", "cscript", "dism", "dllhost", "dxdiag",
+    "explorer", "find", "hostname", "iexplore", "ipconfig", "mshta", "msiexec", "net", "netsh",
+    "notepad", "odbcad32", "ping", "reg", "regedit", "regsvr32", "rpcss", "rundll32", "sc",
+    "schtasks", "services", "sort", "start", "taskkill", "tasklist", "winemenubuilder", "winemine",
+    "wineboot", "winecfg", "winedbg", "winefile", "winepath", "winhelp", "winhlp32", "winver",
+    "wmic", "wordpad", "wscript", "wusa", "xcopy",
+}
+RUNTIME_PRODUCTS = {
+    "common files", "internet explorer", "windows media player", "windows nt", "microsoft.net",
+    "windows defender", "openxr", "vrclient",
+}
+CACHE_FOLDERS = {"temp", "cache", "caches", "code cache", "gpucache", "crashdumps", "package cache"}
+PROFILE_METADATA = {"desktop.ini", "thumbs.db"}
+PROFILE_REGISTRY = {"ntuser.dat", "ntuser.dat.log", "ntuser.ini"}
+DATA_FOLDERS = {"save", "saves", "saved", "savegame", "savegames", "saved games", "savedgames",
+                "userdata", "profiles", "config", "screenshots", "captures", "replays", "mods", "exports"}
+PERSONAL_SUFFIXES = {".sav", ".save", ".savegame", ".sgm", ".srm", ".ess", ".fos", ".sl2", ".sl3",
+                     ".doc", ".docx", ".odt", ".ods", ".xls", ".xlsx", ".psd"}
+PROFILE_COLLECTIONS = {"desktop", "downloads", "documents", "my documents", "games",
+                       "saved games", "pictures", "music", "videos", "appdata"}
+MSVC_ASSEMBLY = re.compile(r"^(?:(?:amd64|x86|wow64)_)?microsoft[.]vc[0-9]+[.]crt(?:_.+)?$", re.I)
+MSVC_DLL = re.compile(r"^(?:msvc[pr][0-9]+(?:_[a-z0-9]+)?|vcruntime[0-9]+(?:_[a-z0-9]+)?|"
+                      r"concrt[0-9]+|ucrtbase|api-ms-win-crt-[a-z0-9-]+)[.]dll$", re.I)
+FRAMEWORK_VERSION = re.compile(r"^v[0-9]+(?:[.][0-9]+){1,3}$", re.I)
+FRAMEWORK_TOOLS = {"csc", "cvtres", "ilasm", "msbuild", "ngen", "regasm", "regsvcs", "vbc"}
+CACHED_INSTALLER = re.compile(r"^(?:installer|setup|uninstall|uninstaller)(?:[-_ ].*)?\.exe$", re.I)
+MICROSOFT_RUNTIME = re.compile(r"^Microsoft (?:Visual C\+\+.*Redistributable|\.NET.*(?:Runtime|Framework))",
+                               re.I)
 COMPONENT = re.compile(
     r"^(?:bin(?:32|64)?|binaries|x86|x64|x86_64|amd64|i[36]86|32[- ]?bit|64[- ]?bit|"
-    r"(?:win|windows)[-_ ]?(?:32|64|x86|x64)?|server|dedicated[-_ ]?server|"
-    r"redist(?:ributables)?|_commonredist|prerequisites|directx|vcredist)$", re.I)
-BUNDLED = {"_commonredist", "redist", "redistributables", "prerequisites", "directx", "vcredist"}
+    r"(?:win|windows)[-_ ]?(?:32|64|x86|x64)|server|dedicated[-_ ]?server)$", re.I)
 SUPPORT_EXE = re.compile(
     r"^(?:crash(?:pad|report(?:er|client)?|handler|sender)(?:[-_ ].*)?|"
     r"(?:ue4|ue5)[-_ ]?prereq.*|(?:vc|vcredist|vc_redist)[-_. ].*|vcredist(?:32|64)?|"
@@ -29,11 +55,10 @@ SUPPORT_EXE = re.compile(
     r"unitycrashhandler(?:32|64)?|easyanticheat(?:[-_ ].*)?|"
     r"(?:install_|uninstall_)?battleye|beservice(?:_x64)?|belauncher|"
     r"eosoverlayrenderer.*|epiconlineservicesinstaller|"
-    r".*(?:config(?:uration)?|crashreporter)|"
     r"(?:config|configure|configuration|settings|setup|launcher|dedicatedserver)(?:[-_ ].*)?|"
     r"(?:.*[-_ ])(?:config|configuration|settings|launcher|crashreporter|server))\.exe$", re.I)
 VARIANT = re.compile(r"(?:[-_ ]?win(?:dows)?[-_ ]?(?:32|64|x86|x64)|[-_ ]?x(?:86|64)|"
-                     r"[-_ ](?:32|64|shipping|server|dedicatedserver)|[-_ ]?launcher|(?<=[a-z])(?:32|64))$", re.I)
+                     r"[-_ ](?:32|64|shipping|server|dedicatedserver)|[-_ ]?(?:launcher|config(?:uration)?)|(?<=[a-z])(?:32|64))$", re.I)
 UNINSTALLER = re.compile(r"^(?:unins\d*|uninstall(?:er)?)(?:[-_ ].*)?\.exe$", re.I)
 MANIFEST = re.compile(r"^(?:goggame-\d+\.info|appmanifest_\d+\.acf|appxmanifest\.xml|"
                       r"installmanifest\.xml)$", re.I)
@@ -56,18 +81,31 @@ class Installation:
 
 
 @dataclass(frozen=True)
+class UserFile:
+    relative: Path
+    directory: Path
+    logical_bytes: int
+    allocated_bytes: int
+    identity: tuple
+
+
+@dataclass(frozen=True)
 class PrefixProfile:
     ownership: str
     installations: tuple = ()
     issues: tuple = ()
     fingerprint: tuple = ()
     empty: bool = False
+    user_files: tuple = ()
+    skipped_links: tuple = ()
 
     def details(self):
         return {"ownership": self.ownership,
                 "installations": [{"path": str(item.path), "evidence": list(item.evidence)}
                                   for item in self.installations],
-                "issues": list(self.issues)}
+                "issues": list(self.issues),
+                "physical_user_file_count": len(self.user_files),
+                "skipped_links": list(self.skipped_links)}
 
 
 def anchor(path):
@@ -104,7 +142,7 @@ def uninstall_locations(raw):
                 for key in ("installlocation", "inno setup: app path"):
                     path = windows_location(values.get(key, ""))
                     if path is not None:
-                        yield path
+                        yield path, None, values.get("displayname", "")
                         break
                 else:
                     for key in ("displayicon", "uninstallstring", "quietuninstallstring"):
@@ -112,7 +150,7 @@ def uninstall_locations(raw):
                         if match:
                             path = windows_location(match[0])
                             if path is not None:
-                                yield path.parent
+                                yield path.parent, path, values.get("displayname", "")
                                 break
             section = line[1:].split("]", 1)[0].replace("\\\\", "\\")
             in_record = bool(REG_UNINSTALL.search(section))
@@ -123,23 +161,110 @@ def uninstall_locations(raw):
                 values[match[1].casefold()] = re.sub(r'\\(["\\])', r"\1", match[2])
 
 
-def ignored(path):
-    parts = tuple(part.casefold() for part in path.parts)
-    if len(parts) == 1:
-        return parts[0] in DRIVE_RUNTIME
-    if len(parts) == 2:
-        if parts[0] in PROGRAM_FILES:
-            return parts[1] in PROGRAM_RUNTIME
-        if parts[0] == "programdata":
-            return parts[1] in {"microsoft", "package cache"}
-        if parts[0] == "users":
-            return parts[1] in {"public", "default", "default user", "all users"}
-    # Wine redirects the other profile folders to user data. AppData can
-    # contain per-user applications as well as configuration and saves.
-    if parts[0] == "users":
-        return len(parts) == 3 and parts[2] != "appdata" or (
-            len(parts) == 5 and parts[2] == "appdata" and parts[4] in USER_CACHE)
-    return False
+def path_parts(path):
+    return tuple(part.casefold() for part in path.parts)
+
+
+def cache_context(parts):
+    if parts[:2] in {("programdata", "package cache"), ("windows", "installer"),
+                    ("windows", "temp")}:
+        return True
+    return (len(parts) >= 5 and parts[0] == "users" and parts[2] == "appdata"
+            and parts[4] in CACHE_FOLDERS)
+
+
+def runtime_context(parts):
+    return bool(parts and (parts[0] in {"windows", "openxr", "vrclient"} or
+                          len(parts) >= 2 and parts[0] in PROGRAM_FILES and parts[1] in RUNTIME_PRODUCTS or
+                          parts[:2] == ("programdata", "microsoft")))
+
+
+def net_framework(parts):
+    return (len(parts) == 4 and parts[:2] == ("windows", "microsoft.net")
+            and parts[2] in {"framework", "framework64"} and FRAMEWORK_VERSION.fullmatch(parts[3]))
+
+
+def cache_installer(parts):
+    filename = parts[-1]
+    if not cache_context(parts):
+        return False
+    if CACHED_INSTALLER.fullmatch(filename) or SUPPORT_EXE.fullmatch(filename):
+        return True
+    if parts[:-1] == ("windows", "installer"):
+        return bool(re.fullmatch(r"[a-f0-9]+[.](?:msi|msp|mst)", filename))
+    return (parts[:2] == ("programdata", "package cache")
+            and bool(re.fullmatch(r"vc_runtime(?:minimum|additional)_[\w-]+[.]msi", filename)))
+
+
+def runtime_file(rel, tracked):
+    parts = path_parts(rel)
+    filename = parts[-1]
+    if parts[:-1] in WINDOWS_CORE:
+        if rel.suffix.casefold() == ".dll" or filename.endswith(".exe") and rel.stem.casefold() in WINDOWS_EXE:
+            return True
+    if net_framework(parts[:-1]) and (filename.endswith(".dll") or
+                                       filename.endswith(".exe") and rel.stem.casefold() in FRAMEWORK_TOOLS):
+        return True
+    if len(parts) == 4 and parts[:2] == ("windows", "winsxs") and MSVC_ASSEMBLY.fullmatch(parts[2]):
+        return bool(MSVC_DLL.fullmatch(filename))
+    if len(parts) == 3 and parts[0] in PROGRAM_FILES and parts[1] == "steam":
+        return filename in STEAM_STUB
+    if parts[0] in {"vrclient", "openxr"} and filename in {
+            "vrclient.dll", "vrclient_x64.dll", "wineopenxr64.json", "wineopenxr32.json"}:
+        return True
+    return rel in tracked and runtime_context(parts)
+
+
+def user_directory(relative):
+    """Select user-data reporting groups. These rules never skip a physical directory."""
+    parts = path_parts(relative)
+    if parts[0] == "users" and len(parts) >= 3:
+        if parts[-1] in PROFILE_METADATA or len(parts) == 3 and parts[-1] in PROFILE_REGISTRY:
+            return None
+        if parts[2] != "appdata":
+            return Path(*relative.parts[:min(3, len(parts) - 1)])
+        if len(parts) >= 5:
+            return Path(*relative.parts[:min(5, len(parts) - 1)])
+        return relative.parent
+    if parts[0] == "programdata" and len(parts) >= 2:
+        return Path(*relative.parts[:min(2, len(parts) - 1)])
+    for index, name in enumerate(parts[:-1], 1):
+        if name in DATA_FOLDERS:
+            return Path(*relative.parts[:index])
+    return relative.parent if relative.suffix.casefold() in PERSONAL_SUFFIXES else None
+
+
+def runtime_link(rel, tracked):
+    parts = path_parts(rel)
+    return (runtime_file(rel, tracked) or rel.suffix.casefold() in {".dll", ".so"} or
+            parts[:-1] == ("windows", "fonts") and rel.suffix.casefold() in {".ttf", ".ttc", ".otf", ".fon"} or
+            parts in {("documents and settings",), ("programdata", "application data")})
+
+
+def read_evidence(parent, name, expected_mount):
+    try:
+        fd = os.open(name, READ_FILE, dir_fd=parent)
+    except FileNotFoundError:
+        return None, None
+    with os.fdopen(fd, "rb") as stream:
+        file_stat = os.fstat(stream.fileno())
+        if not stat.S_ISREG(file_stat.st_mode) or mount_id(stream.fileno()) != expected_mount:
+            raise Refusal(f"Unverified prefix evidence file {name}.")
+        raw = stream.read(MAX_REGISTRY + 1)
+        if len(raw) > MAX_REGISTRY or os.fstat(stream.fileno()).st_ctime_ns != file_stat.st_ctime_ns:
+            raise Refusal(f"Prefix evidence file {name} is too large or changed during review.")
+    return raw.decode("utf-8-sig", "surrogateescape"), file_stat
+
+
+def tracked_runtime_files(raw):
+    for line in raw.splitlines():
+        # Proton records directories with a trailing slash. They do not
+        # confer runtime status on the directory or any of its descendants.
+        if not line.startswith("drive_c/") or line.endswith("/"):
+            continue
+        rel = Path(line.removeprefix("drive_c/"))
+        if rel.parts and not rel.is_absolute() and ".." not in rel.parts and runtime_context(path_parts(rel)):
+            yield rel
 
 
 def prefix_profile(path, mounted, shortcut_exes=()):
@@ -151,85 +276,112 @@ def prefix_profile(path, mounted, shortcut_exes=()):
     fingerprints = []
     ambiguous = set()
     ancillary = set()
+    user_files = []
+    skipped_links = []
+    tracked = set()
     launcher = False
     count = 0
 
     def note(stat_result):
         return (stat_result.st_dev, stat_result.st_ino, stat_result.st_ctime_ns)
 
-    def visit(fd, base, expected_mount):
-        nonlocal count, launcher
-        if len(base.parts) > MAX_DEPTH:
-            raise Refusal(f"Installation inspection depth limit reached at {drive / base}.")
-        directories[tuple(part.casefold() for part in base.parts)] = base
-        fingerprints.append((base.as_posix(), note(os.fstat(fd))))
+    def entries_in(fd):
+        nonlocal count
         with os.scandir(fd) as entries:
             for entry in entries:
                 count += 1
                 if count > MAX_ENTRIES:
                     raise Refusal("Installation inspection entry limit reached.")
-                rel = base / entry.name
-                if ignored(rel):
+                yield entry
+
+    def visit(fd, base, expected_mount):
+        nonlocal launcher
+        if len(base.parts) > MAX_DEPTH:
+            raise Refusal(f"Installation inspection depth limit reached at {drive / base}.")
+        key = path_parts(base)
+        if key in directories:
+            issues.append(f"Case-insensitive installation path collision at {drive / base}.")
+        directories[key] = base
+        fingerprints.append((base.as_posix(), note(os.fstat(fd))))
+        for entry in entries_in(fd):
+            rel = base / entry.name
+            parts = path_parts(rel)
+            try:
+                if entry.is_symlink():
+                    if parts[0] == "users":
+                        destination = Path(os.readlink(entry.name, dir_fd=fd))
+                        target = Path(os.path.abspath(drive / base / destination))
+                        scope = "within prefix" if path in target.parents or target == path else "outside prefix"
+                        skipped_links.append(f"Skipped profile symlink {rel} ({scope}).")
+                    elif not runtime_link(rel, tracked):
+                        issues.append(f"Unverified installation symlink at {drive / rel}.")
                     continue
-                try:
-                    if entry.is_symlink():
-                        # Proton can symlink its Steam stub files. Avoid
-                        # traversing even a symlink with a familiar name.
-                        if (len(base.parts) == 2 and base.parts[0].casefold() in PROGRAM_FILES
-                                and base.name.casefold() == "steam" and entry.name.casefold() in STEAM_STUB):
-                            continue
-                        if rel.suffix.casefold() not in {".dll", ".so"}:
-                            issues.append(f"Unverified installation symlink at {drive / rel}.")
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        launcher |= bool(LAUNCHER.search(entry.name))
-                        if len(rel.parts) >= 3 and rel.parts[0].casefold() in PROGRAM_FILES and (
-                                rel.parts[1].casefold() == "steam"):
-                            launcher = True
-                        child = os.open(entry.name, DIRECTORY, dir_fd=fd)
-                        try:
-                            if mount_id(child) != expected_mount:
-                                issues.append(f"Unexpected installation mount at {drive / rel}.")
-                            else:
-                                visit(child, rel, expected_mount)
-                        finally:
-                            os.close(child)
-                        continue
-                    if not entry.is_file(follow_symlinks=False):
-                        issues.append(f"Unexpected special file at {drive / rel}.")
-                        continue
-                    filename = entry.name.casefold()
-                    if (len(base.parts) == 2 and base.parts[0].casefold() in PROGRAM_FILES
-                            and base.name.casefold() == "steam"):
-                        if filename in STEAM_STUB:
-                            continue
+                if entry.is_dir(follow_symlinks=False):
+                    if parts[0] != "users" and LAUNCHER.search(entry.name):
                         launcher = True
-                    if LAUNCHER.search(entry.name) and filename.endswith(".exe"):
+                    if len(rel.parts) >= 3 and parts[0] in PROGRAM_FILES and parts[1] == "steam":
                         launcher = True
-                    bundled = any(part.casefold() in BUNDLED for part in base.parts)
-                    root = base
-                    if MANIFEST.fullmatch(filename):
-                        why = "Installation manifest"
-                    elif bundled and (UNINSTALLER.fullmatch(filename) or SUPPORT_EXE.fullmatch(filename)
-                                      or filename.endswith(".dll")):
-                        continue
-                    elif UNINSTALLER.fullmatch(filename):
-                        why = "Independent uninstaller"
-                    elif filename.endswith(".exe") and not SUPPORT_EXE.fullmatch(filename):
-                        why = "Application executable"
-                        root = anchor(base)
-                        programs[root].add(program_family(rel))
-                    elif filename.endswith((".exe", ".msi", ".com", ".cmd", ".bat", ".dll")):
-                        ancillary.add(rel)
-                        continue
-                    else:
-                        continue
-                    if any(LAUNCHER.search(part) for part in base.parts):
-                        launcher = True
-                    signals[root].add(f"{why} {rel}")
-                    fingerprints.append((rel.as_posix(), note(entry.stat(follow_symlinks=False))))
-                except OSError:
-                    issues.append(f"Installation entry is inaccessible at {drive / rel}.")
+                    child = os.open(entry.name, DIRECTORY, dir_fd=fd)
+                    try:
+                        if mount_id(child) != expected_mount:
+                            issues.append(f"Unexpected installation mount at {drive / rel}.")
+                        else:
+                            visit(child, rel, expected_mount)
+                    finally:
+                        os.close(child)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    issues.append(f"Unexpected special file at {drive / rel}.")
+                    continue
+                filename = parts[-1]
+                # Positive installation markers take precedence over
+                # runtime or cache context and Proton's tracked file list.
+                marker = MANIFEST.fullmatch(filename) or UNINSTALLER.fullmatch(filename)
+                if not marker and runtime_file(rel, tracked):
+                    continue
+                if len(parts) == 3 and parts[0] in PROGRAM_FILES and parts[1] == "steam":
+                    launcher = True
+                cached_tool = cache_installer(parts)
+                group = user_directory(rel)
+                st = None
+                if group is not None and not cached_tool:
+                    st = entry.stat(follow_symlinks=False)
+                    user_files.append(UserFile(Path("pfx/drive_c") / rel, drive / group, st.st_size,
+                                               st.st_blocks * 512, note(st)))
+                root = base
+                if MANIFEST.fullmatch(filename):
+                    why = "Installation manifest"
+                elif UNINSTALLER.fullmatch(filename) and not cached_tool:
+                    why = "Independent uninstaller"
+                elif filename.endswith(".exe") and not cached_tool and not SUPPORT_EXE.fullmatch(filename):
+                    why = "Application executable"
+                    root = anchor(base)
+                    programs[root].add(program_family(rel))
+                elif filename.endswith((".exe", ".msi", ".com", ".cmd", ".bat", ".dll")) and not cached_tool:
+                    ancillary.add(rel)
+                    continue
+                else:
+                    continue
+                if LAUNCHER.search(filename) or any(LAUNCHER.search(part) for part in base.parts):
+                    launcher = True
+                signals[root].add(f"{why} {rel}")
+                fingerprints.append((rel.as_posix(), note(st if st is not None else
+                                                           entry.stat(follow_symlinks=False))))
+            except OSError:
+                issues.append(f"Installation entry is inaccessible at {drive / rel}.")
+
+    def check_layout(fd, directories, files, parent):
+        empty = True
+        for entry in entries_in(fd):
+            empty = False
+            if entry.name in directories and entry.is_dir(follow_symlinks=False):
+                continue
+            if entry.name in files and entry.is_file(follow_symlinks=False):
+                continue
+            # Runtime lock and registry layout is precise enough that an
+            # unexpected directory could contain an uninspected alternate drive.
+            issues.append(f"Unverified prefix entry at {parent / entry.name}.")
+        return empty
 
     if any(point == path or path in point.parents for point in mounted):
         return PrefixProfile("UNKNOWN", issues=("An unexpected mount point is in this prefix.",))
@@ -237,52 +389,81 @@ def prefix_profile(path, mounted, shortcut_exes=()):
     try:
         with directory(path) as prefix_fd:
             expected_mount = mount_id(prefix_fd)
-            with os.scandir(prefix_fd) as contents:
-                names = set()
-                for entry in contents:
-                    names.add(entry.name)
-                    if len(names) > MAX_ENTRIES:
-                        raise Refusal("Prefix layout exceeds the inspection entry limit.")
-            empty = not names
-            if "pfx" not in names:
-                if names - {"version", "tracked_files", "pfx.lock", "config_info"}:
-                    return PrefixProfile("UNKNOWN", issues=("Prefix has files but no verified Proton layout.",))
-                return PrefixProfile("RUNTIME_ONLY", empty=empty)
-            pfx = os.open("pfx", DIRECTORY, dir_fd=prefix_fd)
+            empty = check_layout(prefix_fd, {"pfx", "gstreamer-1.0"},
+                                 {"version", "tracked_files", "pfx.lock", "config_info"}, path)
             try:
-                if mount_id(pfx) != expected_mount:
-                    raise Refusal("Unexpected mount at pfx.")
-                dc = os.open("drive_c", DIRECTORY, dir_fd=pfx)
+                gstreamer = os.open("gstreamer-1.0", DIRECTORY, dir_fd=prefix_fd)
+            except FileNotFoundError:
+                pass
+            else:
                 try:
-                    if mount_id(dc) != expected_mount:
-                        raise Refusal("Unexpected mount at drive_c.")
-                    visit(dc, Path(), expected_mount)
+                    if mount_id(gstreamer) != expected_mount:
+                        raise Refusal("Unexpected mount at gstreamer-1.0.")
+                    for entry in entries_in(gstreamer):
+                        if not (re.fullmatch(r"registry[.][\w.-]+[.]bin", entry.name) and
+                                entry.is_file(follow_symlinks=False)):
+                            issues.append(f"Unverified prefix entry at {path / 'gstreamer-1.0' / entry.name}.")
                 finally:
-                    os.close(dc)
-                for name in ("system.reg", "user.reg", "userdef.reg"):
+                    os.close(gstreamer)
+            raw, st = read_evidence(prefix_fd, "tracked_files", expected_mount)
+            if raw is not None:
+                tracked.update(tracked_runtime_files(raw))
+                fingerprints.append(("tracked_files", note(st)))
+            try:
+                pfx = os.open("pfx", DIRECTORY, dir_fd=prefix_fd)
+            except FileNotFoundError:
+                if shortcut_exes:
+                    issues.append("A shortcut has an executable but the Proton layout is missing.")
+            else:
+                try:
+                    if mount_id(pfx) != expected_mount:
+                        raise Refusal("Unexpected mount at pfx.")
+                    fingerprints.append(("pfx", note(os.fstat(pfx))))
+                    check_layout(pfx, {"drive_c", "dosdevices"},
+                                 {"system.reg", "system.reg.old", "user.reg", "userdef.reg", ".update-timestamp",
+                                  "creation_sync_guard"}, path / "pfx")
                     try:
-                        fd = os.open(name, READ_FILE, dir_fd=pfx)
+                        dosdevices = os.open("dosdevices", DIRECTORY, dir_fd=pfx)
                     except FileNotFoundError:
-                        continue
-                    with os.fdopen(fd, "rb") as stream:
-                        before = os.fstat(stream.fileno())
-                        if not stat.S_ISREG(before.st_mode) or mount_id(stream.fileno()) != expected_mount:
-                            raise Refusal(f"Unverified Wine registry file {name}.")
-                        raw = stream.read(MAX_REGISTRY + 1)
-                        if len(raw) > MAX_REGISTRY or note(os.fstat(stream.fileno())) != note(before):
-                            raise Refusal(f"Wine registry file {name} is too large or changed during review.")
-                        fingerprints.append((name, note(before)))
-                    for target in uninstall_locations(raw.decode("utf-8-sig", "surrogateescape")):
-                        actual = directories.get(tuple(part.casefold() for part in target.parts))
-                        candidate = actual if actual is not None else target
-                        if any(ignored(parent) for parent in (candidate, *candidate.parents) if parent.parts):
+                        pass
+                    else:
+                        try:
+                            if mount_id(dosdevices) != expected_mount:
+                                raise Refusal("Unexpected mount at dosdevices.")
+                            if any(not entry.is_symlink() for entry in entries_in(dosdevices)):
+                                issues.append("Physical data in dosdevices could not be verified.")
+                        finally:
+                            os.close(dosdevices)
+                    dc = os.open("drive_c", DIRECTORY, dir_fd=pfx)
+                    try:
+                        if mount_id(dc) != expected_mount:
+                            raise Refusal("Unexpected mount at drive_c.")
+                        visit(dc, Path(), expected_mount)
+                    finally:
+                        os.close(dc)
+                    for name in ("system.reg", "user.reg", "userdef.reg"):
+                        raw, st = read_evidence(pfx, name, expected_mount)
+                        if raw is None:
                             continue
-                        if actual is None:
-                            ambiguous.add(f"Wine uninstall record in {name} names an unverified location {drive / target}.")
-                            continue
-                        signals[actual].add(f"Windows uninstall registry record in {name}")
-            finally:
-                os.close(pfx)
+                        fingerprints.append((name, note(st)))
+                        for target, executable, title in uninstall_locations(raw):
+                            if MICROSOFT_RUNTIME.search(title) and net_framework(path_parts(target)):
+                                continue
+                            if executable is not None:
+                                if path_parts(executable.parent) in WINDOWS_CORE and executable.name.casefold() in {
+                                        "msiexec.exe", "rundll32.exe", "regsvr32.exe"}:
+                                    continue  # These uninstall frontends reveal no installation location.
+                                if (cache_context(path_parts(executable)) and MICROSOFT_RUNTIME.search(title)
+                                        and SUPPORT_EXE.fullmatch(executable.name)):
+                                    continue
+                            actual = directories.get(path_parts(target))
+                            if actual is None:
+                                ambiguous.add(f"Wine uninstall record in {name} names an unverified location "
+                                              f"{drive / target}.")
+                            else:
+                                signals[actual].add(f"Windows uninstall registry record in {name}")
+                finally:
+                    os.close(pfx)
     except (OSError, Refusal) as exc:
         issues.append(f"Could not complete installation inspection at {drive}. {exc}")
 
@@ -290,10 +471,10 @@ def prefix_profile(path, mounted, shortcut_exes=()):
         if drive not in exe.parents:
             continue
         rel = exe.relative_to(drive)
-        if any(ignored(part) for part in (rel, *rel.parents) if part.parts):
+        if directories.get(path_parts(rel.parent)) != rel.parent:
+            issues.append(f"Shortcut executable is outside inspected installation directories at {exe}.")
             continue
-        base = anchor(rel.parent)
-        signals[base].add(f"Registered shortcut executable {rel}")
+        signals[anchor(rel.parent)].add(f"Registered shortcut executable {rel}")
 
     for rel in sorted(ancillary):
         if not any(root in signals for root in rel.parents):
@@ -301,17 +482,30 @@ def prefix_profile(path, mounted, shortcut_exes=()):
     for root, families in programs.items():
         if len(families) > 1:
             ambiguous.add(f"Distinct application binaries share the installation directory {drive / root}.")
-    if Path() in signals:
-        ambiguous.add("Application evidence at the root of C: has no isolated installation directory.")
+    for root in signals:
+        parts = path_parts(root)
+        if (not parts or len(parts) == 1 and parts[0] in PROGRAM_FILES | {"programdata", "users"} or
+                parts[:1] == ("users",) and (len(parts) == 2 or
+                                             len(parts) == 3 and parts[2] in PROFILE_COLLECTIONS)):
+            ambiguous.add(f"Application evidence at {drive / root} has no isolated installation directory.")
+
+    def is_user_data(item):
+        rel = item.relative.relative_to("pfx/drive_c")
+        if rel.suffix.casefold() in PERSONAL_SUFFIXES:
+            return True
+        for root in rel.parents:
+            if root in signals:
+                return any(part in DATA_FOLDERS for part in path_parts(rel.relative_to(root))[:-1])
+        return True
 
     installations = tuple(Installation(drive / root, tuple(sorted(evidence)[:12]) +
                                        ((f"{len(evidence) - 12} more evidence entries in this directory.",)
                                         if len(evidence) > 12 else ()))
                           for root, evidence in sorted(signals.items()))
-    if launcher:
-        ownership = "SHARED_LAUNCHER"
-    elif issues:
+    if issues:
         ownership = "UNKNOWN"
+    elif launcher:
+        ownership = "SHARED_LAUNCHER"
     elif len(installations) > 1:
         ownership = "MULTIPLE_INSTALLATIONS"
     elif ambiguous:
@@ -321,4 +515,6 @@ def prefix_profile(path, mounted, shortcut_exes=()):
     else:
         ownership = "RUNTIME_ONLY"
     return PrefixProfile(ownership, installations, tuple(sorted(set(issues) | ambiguous)),
-                         tuple(sorted(fingerprints)), empty)
+                         tuple(sorted(fingerprints)), empty,
+                         tuple(sorted((item for item in user_files if is_user_data(item)),
+                                      key=lambda item: item.relative)), tuple(sorted(skipped_links)))

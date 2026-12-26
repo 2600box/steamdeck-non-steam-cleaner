@@ -99,6 +99,7 @@ class OwnershipTests(Fixture):
         write(drive / "windows/system32/rundll32.exe")
         write(drive / "Program Files (x86)/Steam/steam.exe")
         write(drive / "Program Files/Common Files/tool.exe")
+        write(prefix / "tracked_files", "drive_c/Program Files/Common Files/tool.exe\n")
         write(drive / "users/steamuser/AppData/Local/Temp/installer.exe")
         write(drive / "users/steamuser/Saved Games/game/a.sav")
         inventory = self.inventory()

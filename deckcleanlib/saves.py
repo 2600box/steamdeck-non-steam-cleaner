@@ -15,13 +15,35 @@ from .steam import directory_id
 
 SAVE_FOLDERS = {"save", "saves", "saved", "savegame", "savegames", "saved games",
                 "savedgames", "userdata", "profiles", "config"}
-SAVE_SUFFIXES = {".sav", ".save", ".savegame", ".sgm", ".srm", ".ess", ".fos", ".sl2",
-                 ".sl3", ".bak", ".cfg", ".ini", ".profile"}
-USER_BASE = Path("pfx/drive_c/users/steamuser")
-LIKELY = [USER_BASE / path for path in
-          ("Documents", "Saved Games", "AppData/Roaming", "AppData/Local", "AppData/LocalLow")]
-LIKELY += [Path("pfx/drive_c/ProgramData"), Path("pfx/user.reg"), Path("pfx/userdef.reg"),
-           Path("pfx/system.reg")]
+SAVE_SUFFIXES = {".sav", ".save", ".savegame", ".sgm", ".srm", ".ess", ".fos", ".sl2", ".sl3"}
+CONFIG_SUFFIXES = {".bak", ".cfg", ".ini", ".profile"}
+DRIVE = Path("pfx/drive_c")
+REGISTRY = {Path("pfx") / name for name in ("user.reg", "userdef.reg", "system.reg", "system.reg.old")}
+DATA_SUFFIXES = {".dat", ".bin", ".db", ".sqlite", ".sqlite3", ".json", ".xml", ".txt"}
+PROFILE_DATA = {"documents", "my documents", "saved games", "appdata"}
+MAX_INFERRED_FILE = 16 << 20
+MAX_SAVE_FILE = 128 << 20
+
+
+def likely_file(relative, size):
+    if relative in REGISTRY:
+        return True
+    if not inside(relative, DRIVE):
+        return False
+    parts = tuple(part.casefold() for part in relative.relative_to(DRIVE).parts)
+    if not parts or parts[0] == "windows":
+        return False
+    suffix = relative.suffix.casefold()
+    if suffix in SAVE_SUFFIXES:
+        return size <= MAX_SAVE_FILE
+    if size > MAX_INFERRED_FILE:
+        return False
+    if suffix in CONFIG_SUFFIXES:
+        return True
+    if any(part in SAVE_FOLDERS for part in parts[:-1]):
+        return suffix in DATA_SUFFIXES or not suffix
+    return suffix in DATA_SUFFIXES and suffix != ".txt" and (
+        parts[0] == "programdata" or len(parts) >= 4 and parts[0] == "users" and parts[2] in PROFILE_DATA)
 
 
 @dataclass(frozen=True)
@@ -40,36 +62,51 @@ def candidates(prefix):
     result = {}
     warnings = []
 
-    def walk(fd, base, full):
+    def walk(fd, base):
         for name in sorted(os.listdir(fd)):
             rel = base / name
-            included = full or any(inside(rel, folder) for folder in LIKELY) or (
-                name.casefold() in SAVE_FOLDERS and inside(rel, Path("pfx/drive_c")))
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISLNK(st.st_mode):
-                if included or any(inside(folder, rel) for folder in LIKELY):
+                if inside(rel, DRIVE / "users") or likely_file(rel, 0):
                     warnings.append(f"Skipped symlink: {rel}")
                 continue
             if stat.S_ISDIR(st.st_mode):
-                # Registry files and common user paths have their own rules;
-                # skip the stock Windows runtime while looking for in-game saves.
-                if rel == Path("pfx/drive_c/windows"):
+                if rel.parent == DRIVE and rel.name.casefold() == "windows":
                     continue
                 child = os.open(name, DIRECTORY, dir_fd=fd)
                 try:
                     if mount_id(child) != expected_mount:
                         raise Refusal(f"Mount inside save source: {prefix / rel}")
-                    walk(child, rel, included)
+                    walk(child, rel)
                 finally:
                     os.close(child)
-            elif stat.S_ISREG(st.st_mode) and (included or
-                    inside(rel, Path("pfx/drive_c")) and rel.suffix.casefold() in SAVE_SUFFIXES):
+            elif stat.S_ISREG(st.st_mode) and likely_file(rel, st.st_size):
                 result[str(rel)] = Save(str(rel), st.st_size, signature(st))
 
     with directory(prefix) as root:
         expected_mount = mount_id(root)
-        walk(root, Path(), False)
+        walk(root, Path())
+
     return list(result.values()), warnings
+
+
+def unbacked_user_data(profile, files):
+    """Estimate physical user files outside the proposed save backup."""
+    backed = {item.relative for item in files}
+    groups = {}
+    seen = set()
+    for item in profile.user_files:
+        if str(item.relative) in backed:
+            continue
+        row = groups.setdefault(item.directory, {"path": str(item.directory), "files": 0,
+                                                  "logical_bytes": 0, "allocated_bytes": 0})
+        row["files"] += 1
+        key = (item.directory, item.identity[:2])
+        if key not in seen:
+            row["logical_bytes"] += item.logical_bytes
+            row["allocated_bytes"] += item.allocated_bytes
+            seen.add(key)
+    return [groups[path] for path in sorted(groups)]
 
 
 def backup_root(override=None):

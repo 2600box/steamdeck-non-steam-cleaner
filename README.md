@@ -92,10 +92,15 @@ from Steam if obsolete, and run a fresh plan. External installations, shared
 launchers and ambiguous prefixes are protected. Only verified per-account Steam
 grid copies can be removed as artwork. Source artwork files stay in place.
 
-Prefix review looks below custom game folders, publisher directories,
-ProgramData and per-user AppData. It uses executable locations, common game
-manifests, independent uninstallers and Wine uninstall records as evidence.
-Ordinary Proton files and recognised game helpers are accounted for separately.
+Prefix review inspects physical directories across the Windows drive,
+including custom folders, Common Files, ProgramData, AppData and every
+Windows user profile. This includes Desktop, Downloads, Documents and Public
+folders when they exist physically inside the prefix. Profile symlinks are
+reported and their targets are left alone. Executable locations, manifests,
+independent uninstallers and Wine uninstall records provide installation
+evidence. Proton's tracked runtime files, known system binaries and cache
+installers are assessed individually. A directory name cannot hide an
+installation manifest or a credible registry record.
 If a prefix holds multiple installations or ownership is uncertain, the
 game removal plan protects the whole prefix and shows the evidence. A verified
 separate launch prefix and independently owned cache can still be removed.
@@ -134,7 +139,7 @@ metadata still blocks removal. Cleanup operates on the whole verified prefix.
 | `MULTIPLE_INSTALLATIONS` | Separate directories contain independent installation evidence |
 | `POSSIBLY_SHARED` | The scanner found unresolved installation evidence |
 | `SHARED_LAUNCHER` | A recognised shared launcher protects the prefix |
-| `RUNTIME_ONLY` | The scan found Proton files or user data and no independent installation evidence |
+| `RUNTIME_ONLY` | The scan found no independent installation evidence. Physical user files may still be present |
 | `UNKNOWN` | An inaccessible path, unexpected mount or inspection limit prevents a decision |
 
 | Status | Meaning |
@@ -155,13 +160,20 @@ working directory, override, manifest or process depends on the storage.
 
 ## Save backups and restoration
 
-When deleting prefixes, deckclean looks in Proton's Steam user Documents,
-Saved Games, AppData and ProgramData, checks registry files, and looks for
-common save/configuration files and directories within the Windows installation.
-It skips symlinks, including links to host Documents. Review the candidate list
-with `saves` during removal. Backups are heuristic. Review any saves elsewhere
-separately before proceeding, especially for custom launchers and games that
-store data without conventional filenames.
+Before deleting a prefix, deckclean proposes a backup of likely save files,
+configuration and Wine registry files. It looks across physically present
+Windows user profiles and game data folders. Photo collections, downloads
+and general documents need separate copies. File type and size limits keep
+large unrelated files out of the proposed save backup. Review the candidate
+list with `saves` during removal.
+
+When physical user or application data falls outside the proposed backup,
+the review shows the affected directories, file counts and estimated size.
+Copy anything you want to keep before continuing. Removal requires the exact
+`ACKNOWLEDGE USER DATA PATH` confirmation for each affected prefix. The
+confirmation follows the backup choice, so turning off backups can expose
+additional files. A nested change to installations or reviewed user data
+invalidates a removal plan and requires a fresh review.
 
 The default location is `${XDG_DATA_HOME:-$HOME/.local/share}/deckclean/backups`.
 Use `--backup-dir PATH` or `DECKCLEAN_BACKUP_DIR` to choose a private location
@@ -275,10 +287,11 @@ only. Older bulk deletion flags are refused before scanning. Use `--api` or
 - Automatic removal supports individual managed Proton prefixes, shader caches
   and account grid files. Shared launcher prefixes, external game directories,
   unreadable layouts, Steam runtime files and general caches are report-only.
-- Installation evidence is heuristic and bounded. The scanner skips known
-  runtime and cache directories, and it can protect unconventional layouts
-  when their ownership is unclear. Script contents and dynamic dependencies
-  are outside static shortcut inspection.
+- Installation evidence is heuristic and bounded. Profiles with unreadable
+  directories, unexpected mounts, unfamiliar alternate drives or exceeded
+  scan limits require investigation. Proton and Wine builds can lay out
+  runtime files differently. Script contents and dynamic dependencies are
+  outside static shortcut inspection.
 - Steam can remain in Gaming Mode for inspection and eligible removal. Close
   the selected game or launcher and avoid starting or installing games during
   removal. Unreadable process state can block cleanup.

@@ -43,7 +43,9 @@ A shortcut identity contains `appid`, `game_id`, `account`, `steam_root`,
 A storage row has `kind` (`prefix`, `shader` or `artwork`), `path`, `appid`,
 `library`, `title`, `classification`, `eligible`, `default_selected`,
 `reasons` and `size`. Prefix rows add `installation_profile` with `ownership`,
-`installations` (absolute directory and evidence strings), and `issues`.
+`installations` (absolute directory and evidence strings), `issues`,
+`skipped_links` and `physical_user_file_count`. The latter is a heuristic count
+of observed data files. Ownership describes the detected installations.
 `prefix_confirmation` indicates that a separate whole-prefix confirmation is
 required if selected. Inspection also exposes `associations` (role, confidence
 and evidence) and `other_shortcuts` for each linked row. A size object carries
@@ -56,8 +58,12 @@ storage assessment can make a target eligible.
 `remove --json` produces a proposal for the default selection. Its `review`
 can be null when nothing is default-selected. A review includes the exact
 `paths`, deduplicated `size`, `save_candidates` indexed by original prefix,
-`prefix_confirmations` (exact paths requiring individual confirmation), and
-process blockers. Save candidate files are relative to the prefix. A
+`prefix_confirmations` (exact paths requiring individual confirmation),
+`user_data_confirmations`, `unbacked_user_data` and process blockers.
+`unbacked_user_data` maps each affected prefix to groups with a directory
+`path`, `files`, `logical_bytes` and `allocated_bytes`. These are estimates
+based on physical user and application data outside the proposed backup.
+ Save candidate files are relative to the prefix. A
 future UI can render the proposal and use the Python API for newly selected
 components and confirmation. A JSON proposal never authorises execution.
 
@@ -87,10 +93,14 @@ The executor reacquires discovery under an exclusive lock, verifies the
 paths and owners, preflights mounts and Trash, and verifies any requested
 backup before staging. Subsequent targets are revalidated individually.
 Profiles are cached per inventory and rebuilt during execution. The executor
-compares reviewed installation evidence against fresh directory and file
-identities. The bounded installation scan and deletion walk use directory
-descriptors without following symlinks and check Linux mount identities
-before and during recursion. An entire batch
+compares reviewed installation and user-data evidence against fresh
+directory and file identities. The bounded installation scan walks
+physical directories even in runtime, cache and Windows profile locations.
+Positive file-level runtime evidence affects classification. Manifests,
+credible uninstall records and registered executable locations can still
+protect those locations. The installation scan, size estimation and deletion
+walk use directory descriptors without following symlinks and check Linux
+mount identities before and during recursion. An entire batch
 is not atomic. Journals describe completed, pending and staged items so
 partial runs can be diagnosed. The Linux client holds no Steam transaction
 lock, so users should keep the selected game closed until the operation ends.
