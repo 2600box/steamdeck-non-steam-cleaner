@@ -39,9 +39,9 @@ in CLI mode.
 
 | Key | Action |
 | --- | --- |
-| ↑/↓ or `j`/`k` | Navigate rows |
+| ↓ or `j`, ↑ or `k` | Move down or up in lists, details and previews |
 | ←/→ or `h`/`l` | Switch views |
-| Page Up / Page Down, Home / End | Scroll and jump |
+| Page Up / Page Down, Home / End or `g` / `G` | Scroll by page, jump to the top or bottom |
 | Enter / Space | Inspect or expand a row / mark a row |
 | `/` / `~` | Search as you type / toggle fuzzy title matching |
 | `U` | Search across filters |
@@ -158,9 +158,20 @@ because snapshots, reflinks, compression and other processes affect free space.
    Use Enter to inspect a component. Protected items stay in place.
 4. Trash is the default and retains disk usage until purged. Press `T` for
    permanent storage deletion. Save backup is enabled by default.
-5. Press `X` to preview selected paths and retained items. Verify the large
-   installation prefix is selected if you want to free its space. Press
-   `X` again, then type the requested confirmations. Esc cancels before execution.
+5. Press `X` to preview selected paths and retained items. Scroll with
+   `j` and `k`, or press `G` for the end and `g` for the top. Verify the
+   installation prefix is selected if you want to free its space.
+6. If blocked, press `X` for process names and parent IDs. Esc twice returns
+   to components, where `X` runs a fresh check. When the preview says
+   **X continue to confirmation**, press `X` and type the requested
+   confirmations. Esc cancels before execution.
+
+An unverified process means deckclean could not fully inspect it. The game
+may already be closed. If only the environment is restricted, deckclean
+recognises common SteamOS session helpers and Decky workers by their launch
+arguments or parent relationships alongside their names. Readable game
+paths and executable matches still block removal, as do unknown restricted
+processes. Avoid stopping session services to clear a warning.
 
 **Live Steam** in the preview means deckclean has checked the signed-in
 account, non-Steam AppID, title and launch details with the running client.
@@ -294,8 +305,10 @@ list with `saves` during removal.
 When physical user or application data falls outside the proposed backup,
 the review shows the affected directories, file counts and estimated size.
 Copy anything you want to keep before continuing. Removal requires the exact
-`ACKNOWLEDGE USER DATA PATH` confirmation for each affected prefix. The
-confirmation follows the backup choice, so turning off backups can expose
+`ACKNOWLEDGE USER DATA PATH` confirmation for each affected prefix. In the
+browser, type `ACKNOWLEDGE USER DATA`, press Tab to fill the displayed
+directory, then type the numeric prefix ID and press Enter. The confirmation
+follows the backup choice, so turning off backups can expose
 additional files. A nested change to installations or reviewed user data
 invalidates a removal plan and requires a fresh review.
 

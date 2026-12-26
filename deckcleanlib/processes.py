@@ -1,3 +1,4 @@
+# deckcleanlib/processes.py
 """Read same-user process state without invoking game or shell commands."""
 from dataclasses import dataclass
 import os
@@ -14,6 +15,62 @@ class Process:
     ids: set
     paths: set
     names: set
+
+
+def _identity(status):
+    name = re.search(rb"^Name:\t([^\n]+)", status, re.M)
+    parent = re.search(rb"^PPid:\s+(\d+)", status, re.M)
+    return (os.fsdecode(name[1]) if name else "", int(parent[1]) if parent else 0)
+
+
+def process_label(pid, proc=Path("/proc")):
+    """Best-effort display only. Never expose arguments or environment values."""
+    try:
+        name, parent = _identity((proc / str(pid) / "status").read_bytes())
+    except OSError:
+        return f"{pid}  (unavailable)"
+    try:
+        manager, _ = _identity((proc / str(parent) / "status").read_bytes())
+    except OSError:
+        manager = ""
+    parent_label = f"{parent} {manager}".rstrip()
+    return f"{pid}  {name or '?'}  (parent {parent_label})"
+
+
+def _session_helper(entry, status, argv):
+    """Recognise restricted session services only when their role is corroborated."""
+    if not argv or any(re.search(r"(?i)compatdata|shadercache|wineprefix|steam_compat_|"
+                                 r"steamappid|steamgameid|\.exe\b|[/\\]pfx[/\\]|"
+                                 r"\b(?:wine64|wine|wineserver|proton)\b", arg) for arg in argv):
+        return False
+    name, parent = _identity(status)
+    program = os.path.basename(argv[0])
+    if name == "systemd":
+        return parent == 1 and program == "systemd" and "--user" in argv
+    if not parent:
+        return False
+    try:
+        owner = (entry.parent / str(parent) / "status").read_bytes()
+    except OSError:
+        return False
+    manager, grandparent = _identity(owner)
+    if name in ("(sd-pam)", "gamescope-wl", "gamescope"):
+        return (manager == "systemd" and grandparent == 1 and
+                (name == "(sd-pam)" or program in ("gamescope", "gamescope-wl")))
+    if name in ("sshd", "sshd-session"):
+        return (manager in ("sshd", "sshd-session") and
+                re.search(rb"^Uid:\s+0\b", owner, re.M) is not None and
+                argv[0].startswith(("sshd: ", "sshd-session: ")))
+    if name == "fusermount3" and program == name:
+        return (manager in ("xdg-document-po", "gvfsd-fuse") or
+                ("-o" in argv and "--" in argv and argv[-1].startswith("/")))
+    # Decky sets each worker's title to "Plugin (/.../plugins/.../main.py)".
+    # Never treat arbitrary children of a plugin as background services.
+    if manager in ("Decky Loader", "PluginLoader") and name:
+        title, _, script = argv[0].partition(" (")
+        return (os.fsencode(title)[:15] == os.fsencode(name) and script.startswith("/") and
+                "/plugins/" in script and script.endswith("/main.py)"))
+    return False
 
 
 def snapshot(proc=Path("/proc")):
@@ -35,7 +92,10 @@ def snapshot(proc=Path("/proc")):
             try:
                 environment = (entry / "environ").read_bytes()
             except PermissionError:
-                uncertain.append(int(entry.name))
+                # Only the missing environment can be excused. Keep all readable
+                # evidence in the normal path, executable and AppID checks.
+                if not _session_helper(entry, status, values):
+                    uncertain.append(int(entry.name))
                 environment = b""
             for record in environment.split(b"\0"):
                 key, _, raw = record.partition(b"=")

@@ -1,3 +1,4 @@
+# tests/test_tui.py
 """Catalogue and real curses regressions on synthetic Steam libraries."""
 import fcntl
 import json
@@ -342,9 +343,61 @@ class TerminalTests(Fixture):
         os.write(session[1], b"q")
         self.assertEqual(session[0].wait(timeout=8), 0)
 
+    def test_phone_blocked_preview_explains_x_and_shows_navigation(self):
+        from test_processes import task
+        prefix, exe = self.game()
+        for i in range(60):
+            write(exe.parent / f"Saves/slot{i:02d}.sav")
+        write(exe.parent / "Saves/zz-last.sav")
+        entry = task(self.proc, 909, 1, "unknown", "unknown", "--private-argument")
+        write(entry / "environ", b"unreadable")
+        command = self.cli_command()
+        command[2] = """
+from pathlib import Path
+from functools import partial
+from deckcleanlib import tui
+import sys
+tui.process_label = partial(tui.process_label, proc=Path(sys.argv[1]))
+read = Path.read_bytes
+def restricted(path):
+    data = read(path)
+    if path.name == "environ" and data == b"unreadable":
+        raise PermissionError()
+    return data
+Path.read_bytes = restricted
+""" + command[2]
+        with patch.object(self, "cli_command", return_value=command):
+            session = self.terminal(rows=49, cols=63)
+        self.await_text(session, b"1 games")
+        self.step(session, b"x", b"Review components")
+        self.step(session, b"tx", b"Unverified processes (1)")
+        self.await_text(session, b"j down  k up  g top  G end")
+        self.await_text(session, b"Blocked  X details")
+        self.step(session, b"j", b"slot")
+        self.step(session, b"k", b"BLOCKED")
+        self.step(session, b"G", b"zz-last")
+        self.step(session, b"g", b"BLOCKED")
+        self.step(session, b"x", b"909  unknown  (parent 1)")
+        self.assertNotIn(b"private-argument", session[-1])
+        self.assertNotIn(b"PERMANENTLY DELETE", session[-1])
+        self.assertTrue(prefix.exists())
+        self.step(session, b"\x1b", b"Removal preview")
+        self.step(session, b"\x1b", b"Review components")
+        write(entry / "environ", f"SteamAppId={A}\0")
+        self.step(session, b"x", b"Associated processes running")
+        self.step(session, b"\x1b", b"Review components")
+        write(entry / "environ", b"")
+        self.step(session, b"x", b"X continue to confirmation")
+        self.assertTrue(prefix.exists())
+        os.write(session[1], b"\x1b\x1bq")
+        self.assertEqual(session[0].wait(timeout=8), 0)
+
     def test_mobile_live_preview_and_verified_removal_with_stale_vdf(self):
+        from test_processes import gaming_session
         from test_shortcut_edit import unreal_game
         prefix, _ = unreal_game(self)
+        gaming_session(self.proc)
+        write(prefix / "pfx/drive_c/users/steamuser/Desktop/notes.txt", "unbacked")
         alias = self.base / ".local/share/Steam"
         alias.parent.mkdir(parents=True)
         alias.symlink_to(self.root)
@@ -355,6 +408,13 @@ class TerminalTests(Fixture):
         command[2] = """
 from unittest.mock import patch
 from deckcleanlib.shortcut_edit import SteamRunning
+from pathlib import Path
+read = Path.read_bytes
+def restricted(path):
+    if path.name == "environ":
+        raise PermissionError()
+    return read(path)
+patch.object(Path, "read_bytes", restricted).start()
 patch("deckcleanlib.shortcut_edit.require_steam_closed", side_effect=SteamRunning()).start()
 patch("deckcleanlib.steam_live._target", return_value="/devtools/page/123").start()
 patch("deckcleanlib.steam_live._request", side_effect=lambda path, js:
@@ -366,7 +426,10 @@ patch("deckcleanlib.steam_live._request", side_effect=lambda path, js:
         self.step(session, b"x", b"Review components")
         self.step(session, b"sx", b"Live Steam")
         self.assertTrue(prefix.exists())
-        self.step(session, b"x", b"REMOVE SHORTCUT")
+        self.step(session, b"x", b"press Tab")
+        self.step(session, b"ACKNOWLEDGE USER DATA\t", b"compatdata/")
+        self.assertTrue(prefix.exists())
+        self.step(session, f"{A}\r".encode(), b"REMOVE SHORTCUT")
         self.step(session, f"REMOVE SHORTCUT {A}\r".encode(), b"TRASH")
         self.step(session, f"TRASH {A}\r".encode(), b"Removal verified")
         self.assertFalse(prefix.exists())

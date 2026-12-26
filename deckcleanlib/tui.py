@@ -1,3 +1,4 @@
+# deckcleanlib/tui.py
 """Full-screen terminal frontend for the existing Steam inventory and plans."""
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -19,6 +20,7 @@ from .catalog import (COLUMNS, FILTERS, KINDS, SORTS, Catalogue, Volumes, duplic
 from .fs import Refusal, directory, mounts
 from .inventory import Inventory, Meter, inside
 from .launch import option_labels
+from .processes import process_label
 from .removal import GAMING_MODE, Plan, confirmation_steps, execute, game_plan, storage_assessments
 from .state import State, atomic_json, read_json
 from .steam import canonical, discover
@@ -27,11 +29,11 @@ VIEWS = ("Games", "Duplicate titles", "Proton prefixes", "Shader caches",
          "Orphaned storage", "Save backups", "Diagnostics", "Settings")
 DEFAULTS = {"kind": "non-steam", "sort": "size", "descending": True, "fuzzy": False,
             "columns": list(COLUMNS), "rom_roots": []}
-FOOT = "↑↓ move  ←→ views  / find  Enter details  ? help  Q quit"
-HELP = """Up/Down or j/k    Move
+FOOT = "↑↓ j/k move  ←→ views  / find  Enter details  ? help  Q quit"
+HELP = """Down or j / Up or k    Move or scroll
 Left/Right or h/l    Switch views
 PageUp/PageDown    Move by page
-Home/End or g/G    First or last row
+Home/End or g/G    First or last row or page
 Enter    Inspect or expand a group
 Space    Mark an exact row
 /    Search as you type
@@ -196,7 +198,7 @@ class Screen:
         self.resize()
         h, width = self.shape
         if width < 50 and footer == FOOT:
-            footer = "←→ Views  / Find  X Review  Q Quit"
+            footer = "j/k move  ←→ views  / find  X review  Q quit"
         if heading != self.heading:
             self.window.clear()
             self.heading = heading
@@ -205,7 +207,7 @@ class Screen:
         self.put(0, 0, f"deckclean | {heading}", self.header_style)
         self.put(1, 0, context)
         if h >= 4:
-            self.put(h - 1, 0, footer, curses.A_DIM)
+            self.put(h - 1, 0, footer)
 
     def table(self, heading, rows, cursor, context, footer=FOOT, columns=()):
         h, w = self.shape
@@ -259,6 +261,11 @@ class Screen:
             self.frame(heading, f"Lines {offset + 1}–{min(offset + page, len(shown))} of {len(shown)}", footer)
             for y, line in enumerate(shown[offset:offset + page], 2):
                 self.put(y, 0, line)
+            if len(shown) > page and h >= 5:
+                hint = "j down  k up  g top  G end  ↑↓ scroll  PgUp/PgDn"
+                if w < 27:
+                    hint = "j↓ k↑  g top G end"
+                self.put(h - 2, 0, hint, curses.A_BOLD)
             self.window.refresh()
             key = self.key()
             if key in actions:
@@ -269,9 +276,30 @@ class Screen:
                 self.heading = None
             offset += {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1,
                        curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
-                       curses.KEY_HOME: -len(shown), curses.KEY_END: len(shown)}.get(key, 0)
+                       curses.KEY_HOME: -len(shown), "g": -len(shown),
+                       curses.KEY_END: len(shown), "G": len(shown)}.get(key, 0)
 
-    def edit(self, heading, prompt, value="", *, preview=None):
+    def operation_preview(self, heading, lines, summary):
+        """A blocked X can only explain the check, never advance to confirmation."""
+        hits, unknown = summary["running_pids"], summary["unreadable_pids"]
+        if not hits and not unknown:
+            return self.document(heading, lines, "X continue to confirmation  Esc back", actions=("x", "X"))
+        reasons = []
+        if hits:
+            reasons.append(f"Associated processes running ({len(hits)}). Close the game or launcher.")
+        if unknown:
+            reasons.append(f"Unverified processes ({len(unknown)}). The game may already be closed.")
+        details = [*reasons, "Esc twice to return to components, then X to recheck." if heading == "Removal preview"
+                   else "Return to Save backups to check again."]
+        for label, pids in (("Associated", hits), ("Unverified", unknown)):
+            if pids:
+                details.extend(["", label, *(process_label(pid) for pid in pids)])
+        while self.document(heading, ["BLOCKED", *reasons, "", *lines],
+                            "Blocked  X details  Esc back", actions=("x", "X")):
+            self.document("Process check", details, "Esc back to preview")
+        return False
+
+    def edit(self, heading, prompt, value="", *, preview=None, data_directory=None):
         original = value
         offset = 0
         while True:
@@ -279,7 +307,9 @@ class Screen:
                 preview(value)
             else:
                 h, w = self.shape
-                self.frame(heading, "Enter accepts · Esc cancels", "Backspace edits · Ctrl+U clears")
+                footer = ("After ACKNOWLEDGE USER DATA press Tab, then type the ID"
+                          if data_directory else "Backspace edits · Ctrl+U clears")
+                self.frame(heading, "Enter accepts · Esc cancels", footer)
                 page = max(1, h - 4)
                 lines = wrapped([prompt], max(1, w - 1))
                 offset = max(0, min(offset, max(0, len(lines) - page)))
@@ -299,6 +329,10 @@ class Screen:
                 return value
             if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 value = value[:-1]
+            elif key == "\t" and data_directory and value.rstrip() == "ACKNOWLEDGE USER DATA":
+                # Only complete the displayed directory. The acknowledgement
+                # and the final prefix ID must still be entered explicitly.
+                value = f"{value.rstrip()} {data_directory}/"
             elif key == "\x15":
                 value = ""
             elif isinstance(key, str) and key.isprintable():
@@ -675,8 +709,9 @@ class App:
             return lines
 
         lines = self.screen.work("Inspecting game", describe)
-        return self.screen.document(entry.title, lines, "↑↓ scroll  X review removal  Esc back",
-                                    actions=("x", "X") if entry.kind == "non-steam" else ())
+        if entry.kind == "non-steam":
+            return self.screen.document(entry.title, lines, "X review removal  Esc back", actions=("x", "X"))
+        return self.screen.document(entry.title, lines, "Esc back")
 
     @staticmethod
     def relation(first, other):
@@ -828,15 +863,14 @@ class App:
                 for path in summary["prefix_confirmations"]:
                     cli.print_installation_profile(plan.prefix_profiles[self.inventory.by_path[Path(path)]].details(),
                                                    emit=lines.append)
-                allowed = not (summary["running_pids"] or summary["unreadable_pids"])
-                if not self.screen.document("Removal preview", lines, "X continues to typed confirmations  Esc back"
-                                            if allowed else "Process check blocks removal · Esc back",
-                                            actions=("x", "X") if allowed else ()):
+                if not self.screen.operation_preview("Removal preview", lines, summary):
                     continue
                 confirmed, acknowledged = [], []
                 confirmed_shortcut = None
                 for kind, path, token in confirmation_steps(plan, mode, backup, cli.safe):
-                    if self.screen.edit("Confirm removal", f"Type exactly  {token}") != token:
+                    directory_hint = cli.safe(path.parent) if kind == "data" else None
+                    if self.screen.edit("Confirm removal", f"Type exactly  {token}",
+                                        data_directory=directory_hint) != token:
                         return False
                     if kind == "shortcut":
                         confirmed_shortcut = shortcut.key
@@ -900,9 +934,7 @@ class App:
                                                 lambda _: cli.restore_review(self.inventory, self.backup_folder,
                                                                             identifier))
         lines = [f"Restore {len(data['files'])} file(s) · {cli.human(data['logical_bytes'])}", *data["files"]]
-        allowed = not (data["running_pids"] or data["unreadable_pids"])
-        if self.screen.document("Restore preview", lines, "X continue  Esc cancel" if allowed else
-                                "Process check blocks restoration · Esc back", actions=("x", "X") if allowed else ()):
+        if self.screen.operation_preview("Restore preview", lines, data):
             token = f"RESTORE {identifier}"
             if self.screen.edit("Confirm restore", f"Type exactly  {token}") == token:
                 self.screen.frame("Restoring save files", "Checking destinations again…", "Ctrl+C interrupts")
@@ -924,7 +956,7 @@ class App:
             lines = []
             cli.doctor(self.inventory.steam, self.args, self.backup_folder, self.state,
                        emit=lines.append, inventory=self.inventory)
-            self.screen.document("Diagnostics", lines, "↑↓ scroll  Esc back")
+            self.screen.document("Diagnostics", lines, "Esc back")
         elif view == "Settings":
             self.settings(row.key)
         else:
@@ -1020,7 +1052,7 @@ class App:
                 elif key == "/":
                     self.search(view, cursor)
                 elif key == "?":
-                    self.screen.document(f"{view} help", HELP.splitlines(), "↑↓ scroll  Esc back")
+                    self.screen.document(f"{view} help", HELP.splitlines(), "Esc back")
                 elif key == curses.KEY_F5:
                     self.load()
                 elif key in ("x", "X"):
