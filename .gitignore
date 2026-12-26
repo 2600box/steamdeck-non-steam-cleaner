@@ -3,3 +3,5 @@ reports/
 *api key*
 *.token
 .cache/
+__pycache__/
+*.py[cod]
