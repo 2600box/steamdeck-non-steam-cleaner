@@ -21,7 +21,7 @@ from .fs import Refusal, directory, mounts
 from .inventory import Inventory, Meter, inside
 from .launch import option_labels
 from .processes import process_label
-from .removal import GAMING_MODE, Plan, confirmation_steps, execute, game_plan, storage_assessments
+from .removal import GAMING_MODE, Plan, execute, game_plan, storage_assessments
 from .state import State, atomic_json, read_json
 from .steam import canonical, discover
 
@@ -48,6 +48,8 @@ D    Duplicate titles
 V    Toggle variant groups in Duplicate titles
 X    Review a game or the selected storage
 S    In component review, include the shortcut (live or offline)
+yes + Enter    Approve the whole preview once
+no + Enter or Esc    Cancel the preview
 F5    Refresh inventory and clear marks
 Esc    Return or cancel
 Q    Quit
@@ -114,6 +116,12 @@ class Row:
     recovery: int = 0
 
 
+def movement(key, length, page):
+    return {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1,
+            curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
+            curses.KEY_HOME: -length, "g": -length, curses.KEY_END: length, "G": length}.get(key)
+
+
 @dataclass
 class Cursor:
     key: object = None
@@ -136,12 +144,10 @@ class Cursor:
         self.key = rows[self.index].key
 
     def move(self, key, rows, page):
-        moves = {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1,
-                 curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
-                 curses.KEY_HOME: -len(rows), "g": -len(rows), curses.KEY_END: len(rows), "G": len(rows)}
-        if key not in moves:
+        delta = movement(key, len(rows), page)
+        if delta is None:
             return False
-        self.index += moves[key]
+        self.index += delta
         self.sync(rows, page, find_key=False)
         return True
 
@@ -251,13 +257,19 @@ class Screen:
     def message(self, heading, text):
         return self.document(heading, text.splitlines(), "Enter or Esc to return")
 
-    def document(self, heading, lines, footer, actions=()):
+    def document(self, heading, lines, footer, actions=(), *, question=None):
         offset = 0
+        answer = ""
         while True:
             h, w = self.shape
             page = max(1, h - 4)
             shown = wrapped(lines, max(1, w - 1))
             offset = max(0, min(offset, max(0, len(shown) - page)))
+            if question:
+                prompt = f"{question} yes/no + Enter > "
+                if len(prompt) + 4 >= w:
+                    prompt = "Confirm? yes/no [no] > "
+                footer = prompt + answer
             self.frame(heading, f"Lines {offset + 1}–{min(offset + page, len(shown))} of {len(shown)}", footer)
             for y, line in enumerate(shown[offset:offset + page], 2):
                 self.put(y, 0, line)
@@ -270,20 +282,28 @@ class Screen:
             key = self.key()
             if key in actions:
                 return key
-            if key in ("\n", "\n", curses.KEY_ENTER, "\x1b", "q", "Q"):
+            if key in ("\x1b", "q", "Q"):
                 return None
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                return answer.lower() == "yes" if question else None
             if key == curses.KEY_RESIZE:
                 self.heading = None
-            offset += {curses.KEY_UP: -1, "k": -1, curses.KEY_DOWN: 1, "j": 1,
-                       curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
-                       curses.KEY_HOME: -len(shown), "g": -len(shown),
-                       curses.KEY_END: len(shown), "G": len(shown)}.get(key, 0)
+            delta = movement(key, len(shown), page)
+            if delta is not None and not (answer and isinstance(key, str)):
+                offset += delta
+            elif question and key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                answer = answer[:-1]
+            elif question and key == "\x15":
+                answer = ""
+            elif question and isinstance(key, str) and key.isprintable():
+                # Retain a fourth character so a longer reply cannot become "yes".
+                answer = (answer + key)[:4]
 
-    def operation_preview(self, heading, lines, summary):
+    def operation_preview(self, heading, lines, summary, question):
         """A blocked X can only explain the check, never advance to confirmation."""
         hits, unknown = summary["running_pids"], summary["unreadable_pids"]
         if not hits and not unknown:
-            return self.document(heading, lines, "X continue to confirmation  Esc back", actions=("x", "X"))
+            return self.document(heading, lines, "", question=question)
         reasons = []
         if hits:
             reasons.append(f"Associated processes running ({len(hits)}). Close the game or launcher.")
@@ -299,7 +319,7 @@ class Screen:
             self.document("Process check", details, "Esc back to preview")
         return False
 
-    def edit(self, heading, prompt, value="", *, preview=None, data_directory=None):
+    def edit(self, heading, prompt, value="", *, preview=None):
         original = value
         offset = 0
         while True:
@@ -307,9 +327,7 @@ class Screen:
                 preview(value)
             else:
                 h, w = self.shape
-                footer = ("After ACKNOWLEDGE USER DATA press Tab, then type the ID"
-                          if data_directory else "Backspace edits · Ctrl+U clears")
-                self.frame(heading, "Enter accepts · Esc cancels", footer)
+                self.frame(heading, "Enter accepts · Esc cancels", "Backspace edits · Ctrl+U clears")
                 page = max(1, h - 4)
                 lines = wrapped([prompt], max(1, w - 1))
                 offset = max(0, min(offset, max(0, len(lines) - page)))
@@ -329,10 +347,6 @@ class Screen:
                 return value
             if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 value = value[:-1]
-            elif key == "\t" and data_directory and value.rstrip() == "ACKNOWLEDGE USER DATA":
-                # Only complete the displayed directory. The acknowledgement
-                # and the final prefix ID must still be entered explicitly.
-                value = f"{value.rstrip()} {data_directory}/"
             elif key == "\x15":
                 value = ""
             elif isinstance(key, str) and key.isprintable():
@@ -401,6 +415,59 @@ def game_row(entry):
     return Row(entry.key, entry.title, entry, {
         "total": size, "recoverable": cli.human(entry.recoverable), "added": date,
         "type": entry.kind, "location": entry.location, "status": entry.status})
+
+
+def removal_preview(plan, title, selected, summary, mode, backup):
+    """Keep the consequences of one answer above the scrollable path details."""
+    shortcut = plan.game.shortcut if plan.game else None
+    lines = [title]
+    question = "Remove shortcut?"
+    if selected:
+        paths = "1 path" if len(selected) == 1 else f"{len(selected)} paths"
+        size = cli.human(summary["size"]["estimated_reclaimable_bytes"])
+        if mode == "trash":
+            question = "Trash files and remove shortcut?" if plan.edit else "Move files to Trash?"
+            lines.append(f"Trash · {paths} · {size} after emptying Trash")
+        else:
+            question = "Delete permanently and remove shortcut?" if plan.edit else "Delete permanently?"
+            lines.append(f"Permanent deletion · {paths} · {size}")
+    if summary["save_candidates"]:
+        count = sum(len(data["files"]) for data in summary["save_candidates"].values())
+        lines.append(f"Save backup on · candidates found {count}" if backup else
+                     "Save backup OFF · saves may be lost.")
+    if summary["unbacked_user_data"]:
+        count = sum(group["files"] for groups in summary["unbacked_user_data"].values()
+                    for group in groups)
+        lines.append(f"Outside the save backup · files to remove {count}")
+    if summary["prefix_confirmations"]:
+        lines.append("Whole prefixes included · may contain other games.")
+        lines.extend(summary["prefix_confirmations"])
+    if plan.edit:
+        lines.extend([f"Remove shortcut · account {shortcut.account} · AppID {shortcut.appid}",
+                      shortcut.exe, str(plan.edit.path), "A private database backup is mandatory."])
+        if plan.edit.live:
+            lines.insert(1, "Live Steam · account and shortcut verified")
+            lines.append("Steam may clear matching Proton and shader data. "
+                         "Keep Steam open and leave the library unchanged.")
+        else:
+            lines.insert(1, "Offline Steam · edit backed-up shortcuts.vdf")
+        if not selected:
+            lines.append("Shortcut only. No storage selected.")
+        for item in plan.game.links:
+            if item not in selected:
+                lines.append(f"Kept · {item.path}")
+        if not any(item.kind == "prefix" and any(link["role"] == "installation"
+                   for link in plan.game.links[item]) for item in selected):
+            lines.append("No installation prefix selected. External files are kept.")
+    elif shortcut:
+        lines.append("Keep the Steam shortcut. S toggles it in component review.")
+    cli.print_review(summary, backup, emit=lines.append)
+    for prefix, data in summary["save_candidates"].items():
+        lines.extend((f"Save candidates for {prefix}", *data["files"]))
+    for path in summary["prefix_confirmations"]:
+        cli.print_installation_profile(plan.prefix_profiles[plan.inventory.by_path[Path(path)]].details(),
+                                       emit=lines.append)
+    return lines, question
 
 
 class App:
@@ -835,56 +902,18 @@ class App:
                 summary = self.screen.work("Reviewing exact paths and saves", lambda _: plan.review(
                     selected, backup=backup, remove_shortcut="shortcut" in cursor.marks,
                     allow_live=not self.args.flag("no_api")))
-                lines = [f"Mode: {mode}", title, ""]
-                if selected and mode == "trash":
-                    lines.append("Trash retains disk usage until you purge the trashed items.")
-                if plan.edit:
-                    lines.extend([f"Remove shortcut · account {shortcut.account} · AppID {shortcut.appid}",
-                                  shortcut.exe, str(plan.edit.path), "A private database backup is mandatory."])
-                    if plan.edit.live:
-                        lines.insert(1, "Live Steam · account and shortcut verified")
-                        lines.append("Steam may clear matching Proton and shader data. "
-                                     "Keep Steam open and leave the library unchanged.")
-                    else:
-                        lines.insert(1, "Offline Steam · edit backed-up shortcuts.vdf")
-                    if not selected:
-                        lines.append("Shortcut only. No storage selected.")
-                    for item in plan.game.links:
-                        if item not in selected:
-                            lines.append(f"Kept · {item.path}")
-                    if not any(item.kind == "prefix" and any(link["role"] == "installation"
-                               for link in plan.game.links[item]) for item in selected):
-                        lines.append("No installation prefix selected. External files are kept.")
-                elif shortcut:
-                    lines.append("Keep the Steam shortcut. S toggles it in component review.")
-                cli.print_review(summary, backup, emit=lines.append)
-                for prefix, data in summary["save_candidates"].items():
-                    lines.extend((f"Save candidates for {prefix}", *data["files"]))
-                for path in summary["prefix_confirmations"]:
-                    cli.print_installation_profile(plan.prefix_profiles[self.inventory.by_path[Path(path)]].details(),
-                                                   emit=lines.append)
-                if not self.screen.operation_preview("Removal preview", lines, summary):
+                lines, question = removal_preview(plan, title, selected, summary, mode, backup)
+                if not self.screen.operation_preview("Removal preview", lines, summary, question):
                     continue
-                confirmed, acknowledged = [], []
-                confirmed_shortcut = None
-                for kind, path, token in confirmation_steps(plan, mode, backup, cli.safe):
-                    directory_hint = cli.safe(path.parent) if kind == "data" else None
-                    if self.screen.edit("Confirm removal", f"Type exactly  {token}",
-                                        data_directory=directory_hint) != token:
-                        return False
-                    if kind == "shortcut":
-                        confirmed_shortcut = shortcut.key
-                    elif kind == "prefix":
-                        confirmed.append(path)
-                    elif kind == "data":
-                        acknowledged.append(path)
                 # Execute on the main thread so Ctrl+C reaches the backend and
                 # is recorded in its operation journal.
                 self.screen.frame("Executing reviewed removal", "Revalidating storage and processes…", "Ctrl+C interrupts")
                 self.screen.window.refresh()
                 result = execute(plan, selected, self.discover, self.state, mode=mode, backup=backup,
-                                 backup_folder=self.backup_folder, confirmed_prefixes=confirmed,
-                                 acknowledged_user_data=acknowledged, confirmed_shortcut=confirmed_shortcut)
+                                 backup_folder=self.backup_folder,
+                                 confirmed_prefixes=[Path(p) for p in summary["prefix_confirmations"]],
+                                 acknowledged_user_data=[Path(p) for p in summary["user_data_confirmations"]],
+                                 confirmed_shortcut=shortcut.key if plan.edit else None)
                 if result["status"] == "interrupted":
                     raise cli.Cancelled(f"Removal interrupted · operation {result['id']}")
                 lines = [f"Operation {result['id']} · {result['status']}"]
@@ -934,15 +963,13 @@ class App:
                                                 lambda _: cli.restore_review(self.inventory, self.backup_folder,
                                                                             identifier))
         lines = [f"Restore {len(data['files'])} file(s) · {cli.human(data['logical_bytes'])}", *data["files"]]
-        if self.screen.operation_preview("Restore preview", lines, data):
-            token = f"RESTORE {identifier}"
-            if self.screen.edit("Confirm restore", f"Type exactly  {token}") == token:
-                self.screen.frame("Restoring save files", "Checking destinations again…", "Ctrl+C interrupts")
-                self.screen.window.refresh()
-                count = cli.restore_confirmed(self.backup_folder, identifier, plan, prefixes,
-                                              self.state, self.discover)
-                self.screen.message("Restore complete", f"Restored {count} file(s).")
-                self.load()
+        if self.screen.operation_preview("Restore preview", lines, data, "Restore these saves?"):
+            self.screen.frame("Restoring save files", "Checking destinations again…", "Ctrl+C interrupts")
+            self.screen.window.refresh()
+            count = cli.restore_confirmed(self.backup_folder, identifier, plan, prefixes,
+                                          self.state, self.discover)
+            self.screen.message("Restore complete", f"Restored {count} file(s).")
+            self.load()
 
     def activate(self, view, row):
         if view == "Games":

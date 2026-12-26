@@ -51,7 +51,7 @@ A storage row has `kind` (`prefix`, `shader` or `artwork`), `path`, `appid`,
 `installations` (absolute directory and evidence strings), `issues`,
 `skipped_links` and `physical_user_file_count`. The latter is a heuristic count
 of observed data files. Ownership describes the detected installations.
-`prefix_confirmation` indicates that a separate whole-prefix confirmation is
+`prefix_confirmation` indicates that explicit whole-prefix approval is
 required if selected. Inspection also exposes `associations` (role, confidence
 and evidence) and `other_shortcuts` for each linked row. A size object carries
 `allocated_bytes`, `logical_bytes`, `estimated_reclaimable_bytes` and
@@ -63,7 +63,7 @@ storage assessment can make a target eligible.
 `remove --json` produces a proposal for the default selection. Its `review`
 can be null when nothing is default-selected. A review includes the exact
 `paths`, deduplicated `size`, `save_candidates` indexed by original prefix,
-`prefix_confirmations` (exact paths requiring individual confirmation),
+`prefix_confirmations` (exact paths requiring approval),
 `user_data_confirmations`, `unbacked_user_data` and process blockers.
 `unbacked_user_data` maps each affected prefix to groups with a directory
 `path`, `files`, `logical_bytes` and `allocated_bytes`. These are estimates
@@ -95,7 +95,10 @@ journal-shaped result. Callers must inspect both the operation status and
 each target's status.
 
 The curses game review can opt into `Plan.review(..., remove_shortcut=True)`.
-It requires a separate typed confirmation and passes the exact reviewed
+One `yes` on the preview covers the displayed selection, including the backup
+choice, whole prefixes and any user data outside the backup. The browser
+passes the displayed paths as `confirmed_prefixes` and `acknowledged_user_data`.
+When shortcut removal is selected, it also passes the exact reviewed
 `game.shortcut.key` as `confirmed_shortcut` to `execute`. Only this mode accepts
 an empty storage selection. Offline editing requires Steam to be closed. The executor checks the
 account, slot, AppID, file identity, digest and process state. It preserves

@@ -1,3 +1,4 @@
+# deckcleanlib/removal.py
 """Reusable removal planning and the central destructive operation engine."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -106,7 +107,7 @@ class Plan:
 
 
 def confirmation_steps(plan, mode, backup, path_label=str):
-    """Typed confirmations shared by the terminal frontends."""
+    """Typed confirmations for the line-oriented CLI."""
     verb = "PERMANENTLY DELETE" if mode == "permanent" else "TRASH"
     if not backup and plan.reviewed:
         yield "skip", None, "SKIP BACKUP"

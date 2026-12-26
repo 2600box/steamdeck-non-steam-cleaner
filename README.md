@@ -50,6 +50,7 @@ in CLI mode.
 | `D` / `V` | Duplicate titles / toggle the broader variant and alias view |
 | `X` | Review removal, or review restoration in Save backups |
 | `S` in Review components | Include or exclude the Steam shortcut |
+| `yes` / `no` then Enter | Approve or cancel the entire removal or restore preview |
 | F5 / `?` / Esc / `Q` | Refresh / help / back / quit |
 
 Games starts on non-Steam shortcuts with ROM entries visible. Filters cover the
@@ -161,10 +162,13 @@ because snapshots, reflinks, compression and other processes affect free space.
 5. Press `X` to preview selected paths and retained items. Scroll with
    `j` and `k`, or press `G` for the end and `g` for the top. Verify the
    installation prefix is selected if you want to free its space.
-6. If blocked, press `X` for process names and parent IDs. Esc twice returns
-   to components, where `X` runs a fresh check. When the preview says
-   **X continue to confirmation**, press `X` and type the requested
-   confirmations. Esc cancels before execution.
+6. Type **yes** and press Enter on the preview to approve all marked items
+   together, including any shortcut, whole prefixes and files outside the
+   save backup. Type **no** and press Enter, press Esc or leave the answer
+   blank to go back. Restoring a backup uses the same single prompt.
+
+If blocked, press `X` for process names and parent IDs. Esc twice returns
+to components, where `X` runs a fresh check.
 
 An unverified process means deckclean could not fully inspect it. The game
 may already be closed. If only the environment is restricted, deckclean
@@ -262,7 +266,7 @@ start deselected, including empty directories and stale mappings. Review the
 paths and type the displayed `TRASH ORPHANS` or `PERMANENTLY DELETE ORPHANS`
 confirmation.
 
-An unreferenced prefix with multiple installations or residual ownership
+In the line-oriented CLI, an unreferenced prefix with multiple installations or residual ownership
 uncertainty requires a separate confirmation of its exact path before the
 batch confirmation. Review all the displayed installations first. A live
 shortcut, running process, inaccessible installation or incomplete Steam
@@ -304,20 +308,18 @@ list with `saves` during removal.
 
 When physical user or application data falls outside the proposed backup,
 the review shows the affected directories, file counts and estimated size.
-Copy anything you want to keep before continuing. Removal requires the exact
-`ACKNOWLEDGE USER DATA PATH` confirmation for each affected prefix. In the
-browser, type `ACKNOWLEDGE USER DATA`, press Tab to fill the displayed
-directory, then type the numeric prefix ID and press Enter. The confirmation
-follows the backup choice, so turning off backups can expose
-additional files. A nested change to installations or reviewed user data
+Copy anything you want to keep before continuing. The browser includes these
+files in the single yes/no decision. The line-oriented CLI asks for
+`ACKNOWLEDGE USER DATA PATH` for each affected prefix. Turning off backups
+can expose additional files. A nested change to installations or reviewed user data
 invalidates a removal plan and requires a fresh review.
 
 The default location is `${XDG_DATA_HOME:-$HOME/.local/share}/deckclean/backups`.
 Use `--backup-dir PATH` or `DECKCLEAN_BACKUP_DIR` to choose a private location
 outside all Steam libraries. Verification failure, insufficient disk space or
 a changed candidate set blocks a requested backup and stops removal. Use
-`--no-backup` and the separate `SKIP BACKUP` confirmation only when you accept
-possible save loss. `--backup-saves` explicitly requests the default.
+`--no-backup` only when you accept possible save loss. The CLI asks for
+`SKIP BACKUP` separately. `--backup-saves` explicitly requests the default.
 
 ```sh
 deckclean backups
