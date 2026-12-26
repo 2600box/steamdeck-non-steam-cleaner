@@ -26,6 +26,8 @@ class Plan:
     game: object = None
     reviewed: dict = field(default_factory=dict)
     parents: dict = field(default_factory=dict)
+    prefix_profiles: dict = field(default_factory=dict)
+    prefix_confirmations: set = field(default_factory=set)
 
     @property
     def executable(self):
@@ -44,17 +46,25 @@ class Plan:
         mounted = mounts()
         self.parents.clear()
         self.reviewed.clear()
+        self.prefix_profiles.clear()
+        self.prefix_confirmations.clear()
         parents = {}
         reviewed = {}
+        profiles = {}
         for storage in selected:
             with checked_target(self.inventory, storage, mounted) as (parent, _):
                 parents[storage] = inode(os.fstat(parent))
             if storage.kind == "prefix":
+                profiles[storage] = self.inventory.profile(storage)
                 reviewed[storage.path] = saves.candidates(storage.path)
         hits, unknown = self.processes(selected)
         self.parents = parents
         self.reviewed = reviewed
-        return {"paths": [str(item.path) for item in selected],
+        self.prefix_profiles = profiles
+        self.prefix_confirmations = {row.storage.path for row in self.assessments
+                                     if row.prefix_confirmation and row.storage in selected}
+        return {"prefix_confirmations": [str(path) for path in sorted(self.prefix_confirmations)],
+                "paths": [str(item.path) for item in selected],
                 "size": measure([item.path for item in selected], mounted),
                 "save_candidates": {str(path): {"files": [item.relative for item in found],
                                                 "logical_bytes": sum(item.size for item in found),
@@ -160,8 +170,15 @@ def refresh(plan, selected, discover_again):
                 raise Refusal("Shortcut associations changed. Review a new plan.")
     for storage in selected:
         current = fresh.by_path.get(storage.path)
-        if current != storage or not fresh.assess(current, game).reviewable:
+        if current != storage:
+            raise Refusal(f"Storage identity changed: {storage.path}")
+        assessment = fresh.assess(current, game)
+        if not assessment.reviewable:
             raise Refusal(f"Storage ownership or identity changed: {storage.path}")
+        if assessment.prefix_confirmation != (storage.path in plan.prefix_confirmations):
+            raise Refusal(f"Whole-prefix confirmation requirements changed: {storage.path}")
+        if storage in plan.prefix_profiles and fresh.profile(current) != plan.prefix_profiles[storage]:
+            raise Refusal(f"Installation evidence changed after review: {storage.path}")
     check_processes(plan, selected)
     return fresh
 
@@ -291,7 +308,8 @@ def remove_one(inventory, storage, planned_parent, mode, identifier, journal, jo
                 os.close(stage)
 
 
-def execute(plan, selected, discover_again, state, *, mode="trash", backup=True, backup_folder=None):
+def execute(plan, selected, discover_again, state, *, mode="trash", backup=True, backup_folder=None,
+            confirmed_prefixes=()):
     """Execute previously reviewed targets; callers must obtain explicit confirmation."""
     if os.geteuid() == 0:
         raise Refusal("Run destructive operations as the deck user, without sudo.")
@@ -299,6 +317,8 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
         raise Refusal("Choose Trash or permanent deletion.")
     if not selected or set(selected) != set(plan.parents) or len(selected) != len(plan.parents):
         raise Refusal("Removal selection must match the reviewed plan.")
+    if set(confirmed_prefixes) != plan.prefix_confirmations:
+        raise Refusal("Whole-prefix removal requires explicit confirmation of each reviewed prefix path.")
     if plan.game:
         def order(item):
             if item.kind != "prefix":
@@ -348,10 +368,10 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
                 state.journal(identifier, data)
             estimate = measure([item.path for item in selected], mounted)
             for index, (storage, record) in enumerate(zip(selected, records)):
-                fresh = refresh(plan, selected[index:], discover_again)
                 if backup and storage.path in plan.reviewed:
                     if saves.candidates(storage.path)[0] != plan.reviewed[storage.path][0]:
                         raise Refusal(f"Save candidates have changed: {storage.path}")
+                fresh = refresh(plan, selected[index:], discover_again)
                 remove_one(fresh, storage, plan.parents[storage], mode, identifier, state.journal,
                            data, record)
                 state.journal(identifier, data)

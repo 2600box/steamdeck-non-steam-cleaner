@@ -92,6 +92,14 @@ from Steam if obsolete, and run a fresh plan. External installations, shared
 launchers and ambiguous prefixes are protected. Only verified per-account Steam
 grid copies can be removed as artwork. Source artwork files stay in place.
 
+Prefix review looks below custom game folders, publisher directories,
+ProgramData and per-user AppData. It uses executable locations, common game
+manifests, independent uninstallers and Wine uninstall records as evidence.
+Ordinary Proton files and recognised game helpers are accounted for separately.
+If a prefix holds multiple installations or ownership is uncertain, the
+game removal plan protects the whole prefix and shows the evidence. A verified
+separate launch prefix and independently owned cache can still be removed.
+
 After removing the data, remove the shortcut in **Gaming Mode → Select game →
 Manage → Remove non-Steam game from your library**. Follow the same steps for
 any obsolete installer shortcut you intend to remove. Steam's shortcut database
@@ -113,6 +121,21 @@ one ID, or type `shaders` to select confident orphan shader caches. Prefixes
 start deselected, including empty directories and stale mappings. Review the
 paths and type the displayed `TRASH ORPHANS` or `PERMANENTLY DELETE ORPHANS`
 confirmation.
+
+An unreferenced prefix with multiple installations or residual ownership
+uncertainty requires a separate confirmation of its exact path before the
+batch confirmation. Review all the displayed installations first. A live
+shortcut, running process, inaccessible installation or incomplete Steam
+metadata still blocks removal. Cleanup operates on the whole verified prefix.
+
+| Prefix ownership | Meaning |
+| --- | --- |
+| `CONFIRMED_SINGLE_INSTALLATION` | One installation directory is supported by the available evidence |
+| `MULTIPLE_INSTALLATIONS` | Separate directories contain independent installation evidence |
+| `POSSIBLY_SHARED` | The scanner found unresolved installation evidence |
+| `SHARED_LAUNCHER` | A recognised shared launcher protects the prefix |
+| `RUNTIME_ONLY` | The scan found Proton files or user data and no independent installation evidence |
+| `UNKNOWN` | An inaccessible path, unexpected mount or inspection limit prevents a decision |
 
 | Status | Meaning |
 | --- | --- |
@@ -195,6 +218,18 @@ permissions and metadata in Steam, then rerun `doctor`. The app uses all
 discovered accounts and libraries for safety checks even when the displayed
 games are filtered. `--deep` checks extra locations one level below
 recognised removable mounts and uses the local Steam app database for names.
+`doctor` distinguishes global discovery failures from individual shortcut
+issues. It counts resolved and unresolved shortcuts, native applications,
+Flatpaks, AppImages, recognised launchers, emulators and opaque commands.
+It identifies unresolved shortcuts by title and AppID and shows their known
+storage references. Use `--redacted` when sharing diagnostics.
+
+Unrelated native applications and Flatpaks leave cleanup available. Explicit
+paths and prefix overrides protect the storage they name. Shell and Python
+scripts can have additional run-time dependencies. A script with no direct
+reference leaves independently verified game storage and unrelated shader
+caches eligible and adds a review step for unreferenced prefixes.
+
 `list`, `search` and `scan` update private history after successful discovery.
 History remembers titles and associations for later orphan reviews and never
 authorises deletion. Clearing inventory requires confirmation and leaves
@@ -202,9 +237,10 @@ backups and journals available.
 
 Common options can appear before or after a subcommand. Use one of `--trash`
 and `--permanent`, and one of `--backup-saves` and `--no-backup`, for cleanup.
-`--dry-run` works with removal, orphan tools and restore. `--clean` requires
-a terminal and cannot be combined with `--json` or `--dry-run`.
-`--json` always selects read-only output, including removal and restore plans.
+`--dry-run` works with removal, orphan tools and restore. It also lets
+`list` and `search` run without updating history. `--clean` requires a
+terminal and is incompatible with `--json` and `--dry-run`.
+With `--json`, removal and restore return plans.
 Without a terminal, the default command lists shortcuts. Unattended removal
 and restoration are refused. Use `--verbose` for progress or `--debug` for
 unexpected error details on stderr. Plain output respects `NO_COLOR`.
@@ -237,12 +273,15 @@ only. Older bulk deletion flags are refused before scanning. Use `--api` or
 `--deep-scan` to opt into the legacy name API or expanded scan.
 
 - Automatic removal supports individual managed Proton prefixes, shader caches
-  and account grid files. Shared Wine environments, external game directories,
-  unrecognised layouts, Steam runtime files and general caches require separate
-  handling.
-- Opaque scripts and launch commands and unreadable process state can block
-  cleanup. Steam is free to update its files while running. Close games and
-  avoid starting or installing a game during a confirmed operation.
+  and account grid files. Shared launcher prefixes, external game directories,
+  unreadable layouts, Steam runtime files and general caches are report-only.
+- Installation evidence is heuristic and bounded. The scanner skips known
+  runtime and cache directories, and it can protect unconventional layouts
+  when their ownership is unclear. Script contents and dynamic dependencies
+  are outside static shortcut inspection.
+- Steam can remain in Gaming Mode for inspection and eligible removal. Close
+  the selected game or launcher and avoid starting or installing games during
+  removal. Unreadable process state can block cleanup.
 - Save detection is heuristic and local. Some games use unconventional paths
   or host paths outside Proton. Backups do not rely on Steam Cloud.
 - Linux automated tests use synthetic Steam installations. Physical Steam Deck,

@@ -1,103 +1,18 @@
 """Build the shortcut/storage graph and explain live and orphan ownership."""
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-import os
 from pathlib import Path
 import re
-import shlex
 import stat
 
+from .fs import mounts
+from .launch import inspect_launch, real, reference_paths
+from .prefix import prefix_profile
 from .steam import gameid
-
-LAUNCHER = re.compile(
-    r"ubisoft|uplay|epicgames|epic games|eadesktop|ea app|origin\.exe|battle[. ]?net|"
-    r"gog galaxy|galaxyclient|heroic|lutris|bottles|retroarch|emudeck|emulationstation|"
-    r"pcsx2|rpcs3|dolphin-emu|duckstation|ryujinx|yuzu|cemu|mame|flatpak|umu-run",
-    re.I,
-)
-WRAPPERS = {"env", "gamemoderun", "mangohud", "gamescope"}
-OPAQUE = {"bash", "sh", "zsh", "fish", "dash", "python", "python3", "wine", "wine64",
-          "flatpak", "bwrap", "proton", "steam-run", "cmd.exe", "powershell.exe"}
-OVERRIDES = {"STEAM_COMPAT_DATA_PATH", "WINEPREFIX"}
-PROTON_STEAM_FILES = {"steam.exe", "steamclient.dll", "steamclient64.dll", "steamservice.exe",
-                      "gameoverlayrenderer.dll", "gameoverlayrenderer64.dll"}
-STOCK = {"windows", "users", "programdata", "program files", "program files (x86)",
-         "common files", "internet explorer", "windows media player", "windows nt",
-         "windows defender", "microsoft", "microsoft.net", "desktop.ini",
-         "$recycle.bin", "system volume information", "openxr", "vrclient"}
 
 
 def inside(path, parent):
     return path == parent or parent in path.parents
-
-
-def real(path):
-    try:
-        return path.resolve()
-    except (OSError, RuntimeError, ValueError):
-        return path
-
-
-def local_path(value, base=None):
-    if not value or "\0" in value or "$" in value or value.startswith("~"):
-        return None
-    path = Path(value)
-    if path.is_absolute():
-        return path
-    if base and ("/" in value or "\\" not in value):
-        return base / path
-    return None
-
-
-def split(value):
-    lexer = shlex.shlex(value, posix=True, punctuation_chars=";&|<>")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    return list(lexer)
-
-
-def executable_tokens(value):
-    # Steam quotes the entire filename. Preserve unquoted existing paths,
-    # including apostrophes and spaces, as single path values.
-    if value.startswith("/") and (Path(value).is_file() or
-                                  (Path(value).suffix.casefold() == ".exe" and
-                                   not re.search(r"[;&|<>\x60$]", value))):
-        return [value]
-    return split(value)
-
-
-def prefix_profile(path):
-    """Shallow evidence, never certification that a prefix has no user data."""
-    drive = path / "pfx/drive_c"
-    if real(drive) != drive:
-        return [], True, False
-    if not drive.is_dir():
-        return [], False, False
-    roots = []
-    shared = False
-    try:
-        for folder in (drive, drive / "Program Files", drive / "Program Files (x86)", drive / "Games"):
-            if real(folder) != folder or not folder.is_dir():
-                continue
-            for child in folder.iterdir():
-                if child.name.casefold() in STOCK or child == drive / "Games":
-                    continue
-                if child.is_symlink():
-                    if inside(real(child), drive):
-                        continue
-                    return roots, True, True
-                if (folder.name.casefold() in {"program files", "program files (x86)"} and
-                        child.name.casefold() == "steam" and child.is_dir()):
-                    files = list(child.iterdir())
-                    if all(file.name.casefold() in PROTON_STEAM_FILES and file.is_file()
-                           and not file.is_symlink() for file in files):
-                        continue
-                    shared = True
-                shared |= bool(LAUNCHER.search(child.name))
-                roots.append(child)
-    except OSError:
-        return roots, True, True
-    return roots, shared, True
 
 
 @dataclass
@@ -108,10 +23,20 @@ class Game:
     overrides: dict = field(default_factory=dict)
     links: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
-    unresolved: bool = False
+    kind: str = "unresolved"
+    flatpak: bool = False
+    recognised: str = ""
+    resolution_issues: list = field(default_factory=list)
     shared: bool = False
     installer: bool = False
     missing: bool = False
+
+    @property
+    def unresolved(self):
+        return bool(self.resolution_issues)
+
+    def label(self):
+        return f"{self.shortcut.title} (AppID {self.shortcut.appid}, account {self.shortcut.account})"
 
     def link(self, storage, role, why, confidence="strong"):
         evidence = {"role": role, "evidence": why, "confidence": confidence}
@@ -127,6 +52,7 @@ class Assessment:
     reasons: list
     reviewable: bool
     default: bool = False
+    prefix_confirmation: bool = False
 
 
 class Inventory:
@@ -137,97 +63,62 @@ class Inventory:
         self.by_path = {}
         self.dependencies = defaultdict(list)
         self.profiles = {}
+        self.mounted = None
         self.manifest_ids = {row.appid for row in steam.manifests}
         self.shortcuts_by_id = Counter(row.appid for row in steam.shortcuts)
+        self.storage_parents = defaultdict(list)
         for storage in steam.storage:
+            if storage.kind in ("prefix", "shader"):
+                self.storage_parents[storage.path.parent].append(storage)
             self.by_id[storage.appid].append(storage)
             self.by_path[storage.path] = storage
         self.games = [self.associate(shortcut) for shortcut in steam.shortcuts]
         for game in self.games:
             for storage in game.links:
                 self.dependencies[storage].append(game)
-        self.uncertain = any(game.unresolved for game in self.games)
+        self.unresolved_games = [game for game in self.games if game.unresolved]
+        self.discovery_issues = [f"{item['message']} ({item['path']})" if item["path"] else item["message"]
+                                 for item in steam.diagnostics if item["blocking"]]
 
     def associate(self, shortcut):
-        game = Game(shortcut)
-        paths = []
-        wrapper_options = []
+        launch = inspect_launch(shortcut)
+        game = Game(shortcut, exe=launch.exe, working=launch.working, overrides=launch.overrides,
+                    kind=launch.kind, flatpak=launch.flatpak, recognised=launch.recognised,
+                    resolution_issues=launch.issues, shared=bool(launch.recognised))
         try:
-            working = shortcut.startdir
-            if len(working) >= 2 and working[0] == working[-1] == '"':
-                values = split(working)
-                working = values[0] if len(values) == 1 else ""
-            game.working = local_path(working)
-            if working and not game.working:
-                game.unresolved = True
-            tokens = executable_tokens(shortcut.exe)
-            options = split(shortcut.options)
-            for token in tokens + options:
-                if token and all(c in ";&|<>" for c in token) or re.search(r"\x60|\$\(", token):
-                    game.unresolved = True
-            while tokens and (Path(tokens[0]).name.casefold() in WRAPPERS or
-                              re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", tokens[0])):
-                token = tokens.pop(0)
-                if Path(token).name.casefold() == "gamescope":
-                    if "--" not in tokens:
-                        game.unresolved = True
-                        break
-                    tokens = tokens[tokens.index("--") + 1:]
-                elif "=" in token:
-                    wrapper_options.append(token)
-                elif tokens and tokens[0] == "--":
-                    tokens.pop(0)
-                elif tokens and tokens[0].startswith("-"):
-                    game.unresolved = True
-                    break
-            if not tokens and "%command%" in options:
-                game.unresolved = True
-            command = tokens[0] if tokens else ""
-            game.exe = local_path(command, game.working)
-            name = Path(command).name.casefold()
-            if name in OPAQUE or (game.exe and game.exe.suffix.casefold() in (".sh", ".py", ".appimage")):
-                game.unresolved = True
-            game.shared = bool(LAUNCHER.search(f"{shortcut.title} {command}"))
-            for token in wrapper_options + options + tokens[1:]:
-                key, sep, value = token.partition("=")
-                if sep and key in OVERRIDES:
-                    path = local_path(value)
-                    if key in game.overrides or path is None:
-                        game.unresolved = True
-                    if path is not None:
-                        game.overrides[key] = real(path)
-                        paths.append((path, "custom_prefix", key + " names this prefix"))
-                elif token == "%command%":
-                    continue
-                else:
-                    path = local_path(value if sep else token)
-                    if path is not None:
-                        paths.append((path, "argument", "Absolute argument references storage"))
-                    elif "/compatdata/" in token or re.search(r"\$(?:\{|[A-Za-z_])", token):
-                        game.unresolved = True
-            if not game.exe:
-                game.unresolved = True
-        except (ValueError, OSError):
-            game.unresolved = True
-        try:
-            game.missing = game.exe is None or not game.exe.is_file()
+            game.missing = not game.flatpak and (game.exe is None or not game.exe.is_file())
         except OSError:
-            game.missing = game.unresolved = True
+            game.missing = True
+            game.resolution_issues.append("The executable is inaccessible.")
         if game.missing:
             game.warnings.append("Executable is missing or could not be resolved.")
         if game.exe:
-            paths.append((game.exe, "installation", "Shortcut executable is within this prefix"))
+            launch.references = [(path, role, reason) for path, role, reason in launch.references
+                                 if path != game.exe or role != "argument"]
+            launch.references.insert(0, (game.exe, "installation", "Shortcut executable is within this prefix"))
             game.installer = bool(re.search(r"(?:^|[^a-z])(?:setup|installer|install)(?:[^a-z]|$)",
                                             game.exe.stem, re.I))
         if game.working:
-            paths.append((game.working, "working_directory", "Shortcut working directory references storage"))
-        for raw, role, reason in paths:
-            for path in {Path(os.path.abspath(raw)), real(raw)}:
+            launch.references.append((game.working, "working_directory", "Shortcut working directory references storage"))
+        for raw, role, reason in launch.references:
+            for path in reference_paths(raw):
                 for ancestor in (path, *path.parents):
                     storage = self.by_path.get(ancestor)
-                    if storage and storage.kind == "prefix":
-                        game.link(storage, role, reason,
-                                  "supporting" if role in ("working_directory", "argument") else "strong")
+                    if storage and storage.kind in ("prefix", "shader"):
+                        role_for_kind = "argument" if storage.kind == "shader" else role
+                        game.link(storage, role_for_kind, reason,
+                                  "supporting" if role_for_kind in ("working_directory", "argument") else "strong")
+                # An explicit reference to a managed storage parent can
+                # plausibly access any child in that parent.
+                if path in self.storage_parents:
+                    for storage in self.storage_parents[path]:
+                        game.link(storage, "argument", "Launch path names this storage's immediate parent",
+                                  "supporting")
+        for parent, identifier in sorted(launch.hints):
+            for storage in self.by_id[identifier]:
+                if storage.path.parent.name == parent:
+                    game.link(storage, "argument", "Dynamic or malformed launch path names this storage ID",
+                              "supporting")
         for storage in self.by_id[shortcut.appid]:
             if storage.kind == "artwork":
                 if storage.library == shortcut.root and storage.account == shortcut.account:
@@ -242,8 +133,7 @@ class Inventory:
                 if storage.kind == "shader" and storage.library == prefix.library:
                     game.link(storage, "installation_shader",
                               "Shader cache ID matches the executable's installation prefix")
-        if game.unresolved:
-            game.warnings.append("Some executable or launch-option references could not be parsed reliably.")
+        game.warnings.extend(game.resolution_issues)
         if game.shared:
             game.warnings.append("Shortcut appears to invoke a shared launcher or emulator.")
         if len([item for item in game.links if item.kind == "prefix"]) > 1:
@@ -256,7 +146,11 @@ class Inventory:
 
     def profile(self, storage):
         if storage not in self.profiles:
-            self.profiles[storage] = prefix_profile(storage.path)
+            if self.mounted is None:
+                self.mounted = mounts()
+            executables = [real(game.exe) for game in self.dependencies[storage] if game.exe and not game.missing
+                           and game.kind == "windows" and not game.installer]
+            self.profiles[storage] = prefix_profile(storage.path, self.mounted, executables)
         return self.profiles[storage]
 
     def title(self, storage):
@@ -271,91 +165,139 @@ class Inventory:
                 return row["title"] + " (previously seen)"
         return self.steam.names.get(storage.appid, f"AppID {storage.appid}")
 
+    def unresolved_summary(self, excluding=None):
+        games = [game for game in self.unresolved_games if game is not excluding]
+        names = ", ".join(game.label() for game in games[:5])
+        return f"{names} and {len(games) - 5} more (see doctor)" if len(games) > 5 else names
+
     def assess(self, storage, game=None):
         owners = self.dependencies[storage]
         label = "ACTIVE" if owners else "ORPHANED"
         reasons = []
-        permitted = False
-        default = False
-        prefixes = [item for item in self.by_id[storage.appid] if item.kind == "prefix"]
+        if not self.steam.complete:
+            return Assessment(storage, "UNRESOLVED", self.discovery_issues, False)
         if storage.appid in self.manifest_ids:
             return Assessment(storage, "PROTECTED", ["A Steam manifest claims this AppID."], False)
         if len(owners) > 1:
-            return Assessment(storage, "SHARED", ["Referenced by " + ", ".join(
-                f"{g.shortcut.title} (account {g.shortcut.account})" for g in owners)], False)
-        if storage.kind == "prefix":
-            contents, launcher, has_drive = self.profile(storage)
-            if launcher or any(owner.shared for owner in owners):
-                return Assessment(storage, "PROTECTED", ["Shared launcher or unusual prefix layout detected."], False)
-        elif storage.kind == "shader" and any(self.dependencies[p] or self.profile(p)[1] for p in prefixes):
-            if game is None or any(self.profile(p)[1] or any(g is not game for g in self.dependencies[p])
-                                   for p in prefixes):
-                return Assessment(storage, "ACTIVE", ["A matching prefix has live references or a shared launcher."],
-                                  False)
-        if not self.steam.complete:
-            return Assessment(storage, "UNRESOLVED", ["Steam metadata or library discovery is incomplete."], False)
-        if storage.kind != "artwork" and self.uncertain:
-            # Opaque commands are ubiquitous. Protect ambiguous orphans and
-            # installation prefixes, while allowing exact-ID shader/artwork owners.
-            if game is None or storage.kind == "prefix":
-                return Assessment(storage, "UNRESOLVED", ["A shortcut has unresolved launch references."], False)
+            return Assessment(storage, "SHARED", [
+                f"{owner.label()} · " + "; ".join(ev["evidence"] for ev in owner.links[storage])
+                for owner in owners], False)
+
+        profile = self.profile(storage) if storage.kind == "prefix" else None
+        if profile and profile.ownership in {"SHARED_LAUNCHER", "UNKNOWN"}:
+            why = ("Shared launcher detected in the prefix." if profile.ownership == "SHARED_LAUNCHER"
+                   else "Installation ownership could not be verified.")
+            return Assessment(storage, "PROTECTED", [why, *profile.issues], False)
+        if storage.kind == "shader":
+            for prefix in self.by_id[storage.appid]:
+                if prefix.kind != "prefix":
+                    continue
+                other = [owner for owner in self.dependencies[prefix] if owner is not game]
+                if other:
+                    return Assessment(storage, "ACTIVE", [f"Matching prefix referenced by {g.label()}"
+                                                          for g in other], False)
+                ownership = self.profile(prefix).ownership
+                if ownership in {"MULTIPLE_INSTALLATIONS", "POSSIBLY_SHARED", "SHARED_LAUNCHER", "UNKNOWN"}:
+                    return Assessment(storage, "PROTECTED",
+                                      [f"Matching prefix {prefix.path} has {ownership.lower().replace('_', ' ')}."],
+                                      False)
         if owners:
             owner = owners[0]
+            if owner.shared or owner.unresolved:
+                why = owner.resolution_issues or ["Recognised shared launcher or emulator."]
+                return Assessment(storage, "PROTECTED",
+                                  [f"{owner.label()} · {issue}" for issue in why] +
+                                  [ev["evidence"] for ev in owner.links[storage]], False)
             if owner.missing:
                 label = "MISSING_EXECUTABLE"
+            roles = {ev["role"] for ev in owner.links[storage]}
+            if roles & {"custom_prefix", "argument", "working_directory"} and not roles & {"installation", "launch"}:
+                return Assessment(storage, "PROTECTED", [f"{owner.label()} · {ev['evidence']}"
+                                                         for ev in owner.links[storage]], False)
             if owner is not game:
-                return Assessment(storage, label, ["Referenced by a registered shortcut."], False)
-            if owner.shared or owner.unresolved:
-                return Assessment(storage, "PROTECTED", owner.warnings, False)
+                if profile and profile.ownership in {"MULTIPLE_INSTALLATIONS", "POSSIBLY_SHARED"}:
+                    return Assessment(storage, "PROTECTED", [f"Referenced by {owner.label()}",
+                                                             "The prefix has additional installation evidence."],
+                                      False)
+                return Assessment(storage, label, [f"Referenced by {owner.label()}"], False)
             if storage.kind in ("prefix", "shader") and len(
                     [item for item in self.by_id[storage.appid] if item.kind == storage.kind]) > 1:
                 return Assessment(storage, "UNRESOLVED", ["The same storage ID occurs in multiple libraries."], False)
-            if storage.kind == "prefix":
-                roles = {ev["role"] for ev in game.links[storage]}
+            if profile:
                 if game.overrides or not roles.intersection({"launch", "installation"}):
-                    return Assessment(storage, "PROTECTED", ["Custom or indirect prefix reference."], False)
+                    return Assessment(storage, "PROTECTED", [f"Custom or indirect prefix used by {owner.label()}."],
+                                      False)
                 if owner.missing or owner.installer:
-                    return Assessment(storage, label, ["Missing executable or installer-only shortcut."], False)
-                resolved_exe = real(game.exe)
-                if contents and ("installation" not in roles or
-                                 any(not inside(resolved_exe, root) for root in contents)):
-                    return Assessment(storage, "PROTECTED", ["Additional or unverified installed content in prefix."],
+                    return Assessment(storage, label, [f"Missing executable or installer-only shortcut · {owner.label()}"],
                                       False)
-                if "installation" in roles and (not has_drive or
-                                                 not inside(resolved_exe, storage.path / "pfx/drive_c")):
-                    return Assessment(storage, "PROTECTED", ["Executable lacks a verified Windows installation path."],
-                                      False)
-            reasons.append("Strong shortcut association with no conflicting live references.")
-            permitted = default = True
-        elif storage.kind == "artwork":
+                if profile.ownership != "RUNTIME_ONLY":
+                    if (profile.ownership != "CONFIRMED_SINGLE_INSTALLATION" or "installation" not in roles
+                            or not inside(real(owner.exe), profile.installations[0].path)):
+                        return Assessment(storage, "PROTECTED",
+                                          ["Whole-prefix ownership is not exclusive to the selected shortcut.",
+                                           *profile.issues], False)
+                elif "installation" in roles:
+                    return Assessment(storage, "PROTECTED", ["Executable lacks a verified Windows installation."], False)
+            return Assessment(storage, label, ["Strong shortcut association with no conflicting live references."],
+                              True, True)
+
+        if storage.kind == "artwork":
             return Assessment(storage, "PROTECTED", ["Artwork requires an owning account shortcut."], False)
-        else:
-            if self.shortcuts_by_id[storage.appid]:
-                return Assessment(storage, "ACTIVE", ["Stored shortcut AppID is still registered."], False)
-            if storage.appid in self.steam.mappings:
-                label = "STALE_MAPPING"
-                reasons.append("Compatibility mapping remains, with no known live shortcut or Steam manifest.")
-            if storage.kind == "prefix":
-                if contents:
-                    label = "STALE_MAPPING" if label == "STALE_MAPPING" else "POSSIBLY_ORPHANED"
-                    reasons.append("Possible installed content: " + ", ".join(path.name for path in contents[:12]))
-                elif not has_drive:
-                    try:
-                        empty = not any(storage.path.iterdir())
-                    except OSError:
-                        return Assessment(storage, "UNRESOLVED", ["Prefix contents are inaccessible."], False)
-                    if empty:
-                        label = "EMPTY_PREFIX" if label != "STALE_MAPPING" else label
-                        reasons.append("Directory currently has no entries.")
-                reasons.append("Explicit prefix review is required. User data may still be present.")
-            elif prefixes:
+        if self.shortcuts_by_id[storage.appid]:
+            return Assessment(storage, "ACTIVE", ["Stored shortcut AppID is still registered."], False)
+        if storage.appid in self.steam.mappings:
+            label = "STALE_MAPPING"
+            reasons.append("Compatibility mapping remains, with no known live shortcut or Steam manifest.")
+        confirm = False
+        if profile:
+            confirm = profile.ownership in {"MULTIPLE_INSTALLATIONS", "POSSIBLY_SHARED"} or bool(self.unresolved_games)
+            if profile.installations or confirm:
                 if label != "STALE_MAPPING":
                     label = "POSSIBLY_ORPHANED"
-                reasons.append("A matching unreferenced prefix remains.")
-            else:
-                reasons.append("No registered game, shortcut or relevant prefix matches this cache.")
-            permitted = True
-        return Assessment(storage, label, reasons, permitted, default)
+            elif profile.empty and label != "STALE_MAPPING":
+                label = "EMPTY_PREFIX"
+                reasons.append("Directory currently has no entries.")
+            reasons.extend(profile.issues)
+            if self.unresolved_games:
+                reasons.append(f"No direct reference found. Runtime dependencies remain unverified for "
+                               f"{self.unresolved_summary()}.")
+            reasons.append("Explicit prefix review is required. User data may still be present.")
+        elif any(item.kind == "prefix" for item in self.by_id[storage.appid]):
+            if label != "STALE_MAPPING":
+                label = "POSSIBLY_ORPHANED"
+            reasons.append("A matching unreferenced prefix remains.")
+        else:
+            reasons.append("No registered game, shortcut or relevant prefix matches this cache.")
+        return Assessment(storage, label, reasons, True, prefix_confirmation=confirm)
+
+    def shortcut_diagnostics(self):
+        counts = {name: 0 for name in ("resolved", "native", "flatpak", "launcher", "emulator",
+                                      "appimage", "windows", "opaque", "unresolved")}
+        rows = []
+        for game in self.games:
+            if game.kind != "unresolved":
+                counts[game.kind] += 1
+            if game.flatpak and game.kind != "flatpak":
+                counts["flatpak"] += 1
+            if game.recognised and game.kind != game.recognised:
+                counts[game.recognised] += 1
+            issues = list(game.resolution_issues)
+            if game.missing:
+                issues.append("Executable is missing or could not be resolved.")
+            if not issues:
+                counts["resolved"] += 1
+                continue
+            counts["unresolved"] += 1
+            rows.append({**self.shortcut_identifiers(game), "kind": game.kind, "reasons": issues,
+                         "recognised": game.recognised or None,
+                         "blocks_globally": False,
+                         "affected_storage": [
+                             {"path": str(storage.path), "kind": storage.kind,
+                              "evidence": [item["evidence"] for item in evidence]}
+                             for storage, evidence in sorted(game.links.items(), key=lambda item: item[0].path)
+                         ],
+                         "orphan_prefix_review": game.unresolved})
+        return counts, rows
 
     def related_installers(self, game):
         found = []

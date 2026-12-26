@@ -100,8 +100,8 @@ def validate(top, args):
     removal = args.command in (None, "remove", "orphans", "shaders", "prefixes")
     if not removal and any(args.flag(name) for name in ("trash", "permanent", "backup_saves", "no_backup")):
         top.error("Removal and backup preferences require a cleanup command")
-    if args.flag("dry_run") and not removal and args.command != "restore":
-        top.error("--dry-run requires a cleanup or restore command")
+    if args.flag("dry_run") and not removal and args.command not in {"restore", "list", "search"}:
+        top.error("--dry-run requires a cleanup, restore, list or search command")
     if args.flag("clean") and (args.flag("json") or args.flag("dry_run")):
         top.error("--clean requires an interactive terminal and cannot be combined with --json or --dry-run")
     if args.command in {"search", "inspect", "remove"}:
@@ -212,11 +212,15 @@ class Ambiguous(Refusal):
 
 def item_data(inventory, assessment, *, meter):
     storage = assessment.storage
-    return {"path": str(storage.path), "kind": storage.kind, "appid": storage.appid,
-            "library": str(storage.library), "title": inventory.title(storage),
-            "classification": assessment.classification, "reasons": assessment.reasons,
-            "eligible": assessment.reviewable, "default_selected": assessment.default,
-            "size": meter([storage.path])}
+    row = {"path": str(storage.path), "kind": storage.kind, "appid": storage.appid,
+           "library": str(storage.library), "title": inventory.title(storage),
+           "classification": assessment.classification, "reasons": assessment.reasons,
+           "eligible": assessment.reviewable, "default_selected": assessment.default,
+           "prefix_confirmation": assessment.prefix_confirmation, "size": meter([storage.path])}
+    if storage.kind == "prefix":
+        row["installation_profile"] = inventory.profile(storage).details()
+    return row
+
 
 
 def game_data(inventory, game, meter, detailed=False):
@@ -230,7 +234,12 @@ def game_data(inventory, game, meter, detailed=False):
     installations = {external} if external else set()
     for storage, associations in game.links.items():
         if any(row["role"] == "installation" for row in associations) and game.exe:
-            installations.update(path for path in inventory.profile(storage)[0] if inside(game.exe.resolve(), path))
+            profile = inventory.profile(storage)
+            # Unverified or overlapping directories should not inflate the
+            # installation size estimate.
+            matches = [item.path for item in profile.installations if inside(game.exe.resolve(), item.path)]
+            if matches:
+                installations.add(max(matches, key=lambda path: len(path.parts)))
     installation_bytes = meter(installations)["allocated_bytes"]
     prefix_bytes = meter(item.path for item in game.links if item.kind == "prefix")["allocated_bytes"]
     nested_installation = meter(path for path in installations if any(inside(path, parent) for parent in managed))
@@ -239,6 +248,7 @@ def game_data(inventory, game, meter, detailed=False):
                  "shader_bytes": meter(item.path for item in game.links if item.kind == "shader")["allocated_bytes"],
                  "artwork_bytes": meter(item.path for item in game.links if item.kind == "artwork")["allocated_bytes"]}
     data.update(executable=str(game.exe) if game.exe else None,
+                launch_kind=game.kind,
                 breakdown=breakdown,
                 working_directory=str(game.working) if game.working else None,
                 expected_launch_prefixes=[str(lib / "steamapps/compatdata" / str(game.shortcut.appid))
@@ -249,13 +259,15 @@ def game_data(inventory, game, meter, detailed=False):
                 size=meter(paths), shared_size=meter(shared),
                 estimated_safely_recoverable=meter(permitted)["estimated_reclaimable_bytes"])
     if detailed:
+        if names := inventory.unresolved_summary(excluding=game):
+            data["warnings"].append(f"Other shortcuts with unverified runtime dependencies · {names}")
         rows = []
         for assessment in plan.assessments:
             item = item_data(inventory, assessment, meter=meter)
             item["associations"] = game.links[assessment.storage]
             item["other_shortcuts"] = [inventory.shortcut_identifiers(other)
                                        for other in inventory.dependencies[assessment.storage] if other is not game]
-            if assessment.storage.kind == "prefix":
+            if assessment.storage.kind == "prefix" and item["installation_profile"]["ownership"] != "UNKNOWN":
                 try:
                     found, warnings = saves.candidates(assessment.storage.path)
                     item["potential_save_files"] = [entry.relative for entry in found]
@@ -295,6 +307,7 @@ def print_game(data):
     say(f"{data['title']} · AppID {data['appid']} · account {data['account']}")
     say(f"Executable  {data['executable'] or 'unresolved'}")
     say(f"Working directory  {data['working_directory'] or 'unspecified'}")
+    say(f"Launch method  {data['launch_kind']}")
     say("Launch arguments  " + ("[redacted]" if data["launch_options"]["present"] else "none"))
     for key, path in data["launch_options"]["prefix_overrides"].items():
         say(f"  {key}  {path}")
@@ -332,9 +345,23 @@ def print_item(row, index=""):
     say(f"  {row['path']}")
     for reason in row["reasons"]:
         say(f"  {reason}")
+    if "installation_profile" in row:
+        print_installation_profile(row["installation_profile"])
+    if row["prefix_confirmation"]:
+        say("  Whole-prefix review requires confirmation of this exact path.")
     if row["size"]:
         for warning in row["size"]["measurement_warnings"]:
             say(f"  {warning}")
+
+
+def print_installation_profile(profile):
+    say(f"  Prefix ownership  {profile['ownership']}")
+    for installation in profile["installations"]:
+        say(f"  Installation  {installation['path']}")
+        for evidence in installation["evidence"]:
+            say(f"    {evidence}")
+    for reason in profile["issues"]:
+        say(f"  {reason}")
 
 
 def list_games(inventory, args, meter):
@@ -440,6 +467,8 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
     dry = args.flag("dry_run") or args.flag("json")
     backup = not args.flag("no_backup")
     mode = "permanent" if args.flag("permanent") else "trash"
+    names = inventory.unresolved_summary(excluding=plan.game) if not orphan else ""
+    warnings = [f"Other shortcuts with unverified runtime dependencies · {names}"] if names else []
     if dry:
         if orphan:
             output(args, {"storage": rows, "complete": inventory.steam.complete, "mode": mode,
@@ -449,9 +478,12 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
                     (not args.flag("library") or item.storage.library == canonical(args.library))]
         review = plan.review(defaults) if defaults else None
         data = {"game": inventory.shortcut_identifiers(plan.game), "storage": rows,
-                "mode": mode, "backup_saves": backup, "review": review, "complete": inventory.steam.complete}
+                "mode": mode, "backup_saves": backup, "review": review, "complete": inventory.steam.complete,
+                "warnings": warnings}
         def render(data):
             say(data["game"]["title"])
+            for warning in data["warnings"]:
+                say(warning)
             for row in data["storage"]:
                 print_item(row)
             if data["review"]:
@@ -465,7 +497,7 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
         raise Refusal("Removal requires a terminal on stdin and stdout. Use --dry-run or --json for a plan.")
     if plan.game:
         say(plan.game.shortcut.title)
-        for warning in plan.game.warnings:
+        for warning in [*plan.game.warnings, *warnings]:
             say(warning)
         installers = inventory.related_installers(plan.game)
         if installers:
@@ -486,12 +518,21 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
     if not backup and review["save_candidates"] and prompt("Type SKIP BACKUP to accept possible save loss: ") != "SKIP BACKUP":
         raise Cancelled("Removal cancelled.")
     verb = "PERMANENTLY DELETE" if mode == "permanent" else "TRASH"
+    confirmed_prefixes = []
+    for path in sorted(plan.prefix_confirmations):
+        say(f"Review all detected installations in {path}")
+        print_installation_profile(plan.prefix_profiles[inventory.by_path[path]].details())
+        token = f"{verb} PREFIX {safe(path)}"
+        if prompt(f"Type {token} to confirm this whole prefix, or q to cancel: ") != token:
+            raise Cancelled("Removal cancelled.")
+        confirmed_prefixes.append(path)
     token = f"{verb} {plan.token}"
     if prompt(f"Type {token} to confirm, or q to cancel: ") != token:
         raise Cancelled("Removal cancelled.")
     progress(args, "Revalidating metadata, processes and reviewed paths…")
     result = execute(plan, selected, refresh, state, mode=mode, backup=backup,
-                     backup_folder=saves.backup_root(args.flag("backup_dir")))
+                     backup_folder=saves.backup_root(args.flag("backup_dir")),
+                     confirmed_prefixes=confirmed_prefixes)
     say(f"Operation {result['id']} · {result['status']}")
     for item in result["targets"]:
         say(f"  {item['status']}  {item['path']}")
@@ -517,6 +558,11 @@ def doctor(steam, args, folder, state):
     available = [str(path) for path, present in steam.libraries.items() if present]
     unavailable = [str(path) for path, present in steam.libraries.items() if not present]
     diagnostics = steam.diagnostics
+    shortcut_counts, shortcut_issues = Inventory(steam).shortcut_diagnostics()
+    if args.redacted:
+        shortcut_issues = [{"kind": item["kind"], "reasons": item["reasons"], "recognised": item["recognised"],
+                            "blocks_globally": False, "affected_storage": len(item["affected_storage"]),
+                            "orphan_prefix_review": item["orphan_prefix_review"]} for item in shortcut_issues]
     target = next((path for path in (folder, *folder.parents) if path.exists()), folder)
     backup_check = (not any(inside(folder.resolve(), lib) for lib in steam.libraries) and
                     target.is_dir() and os.access(target, os.W_OK | os.X_OK) and
@@ -557,6 +603,8 @@ def doctor(steam, args, folder, state):
             "accounts": len(steam.accounts) if args.redacted else
             [{"root": str(root), "id": account} for root, account in sorted(steam.accounts)],
             "shortcuts": len(steam.shortcuts), "manifests": len(steam.manifests),
+            "shortcut_counts": shortcut_counts, "shortcut_issues": shortcut_issues,
+            "discovery_blocks_globally": not steam.complete,
             "compatibility_mappings": len(steam.mappings),
             "prefixes": sum(item.kind == "prefix" for item in steam.storage),
             "shader_caches": sum(item.kind == "shader" for item in steam.storage),
@@ -588,6 +636,20 @@ def doctor(steam, args, folder, state):
                     "binary_vdf_errors", "incomplete_operations", "backup_directory",
                     "backup_directory_writable", "unreadable_same_user_processes", "optional_dependencies"):
             say(f"{key.replace('_', ' ').capitalize()}  {value[key]}")
+        for key, count in value["shortcut_counts"].items():
+            say(f"Shortcuts · {key}  {count}")
+        for issue in value["shortcut_issues"]:
+            label = (f"{issue['title']} (AppID {issue['appid']}, account {issue['account']})"
+                     if "title" in issue else "Shortcut details redacted")
+            recognised = f" · recognised {issue['recognised']}" if issue["recognised"] else ""
+            say(f"{label} · {issue['kind']}{recognised} · scoped review")
+            for reason in issue["reasons"]:
+                say(f"  {reason}")
+            if isinstance(issue["affected_storage"], list):
+                for affected in issue["affected_storage"]:
+                    say(f"  {affected['path']} · {', '.join(affected['evidence'])}")
+            if issue["orphan_prefix_review"]:
+                say("  Unreferenced prefixes require whole-prefix review.")
         for entry in value["trash"]:
             say(f"Trash  {entry['library']} · {'likely available' if entry['likely_writable'] else 'unavailable'}")
         for issue in value["diagnostics"]:
@@ -736,7 +798,8 @@ def run(args):
     library = canonical(libraries[0]) if libraries else None
     plan = orphan_plan(inventory, kind, library)
     if command == "orphans":
-        plan.assessments = [row for row in plan.assessments if row.classification not in ("ACTIVE", "SHARED")]
+        plan.assessments = [row for row in plan.assessments if row.classification not in ("ACTIVE", "SHARED")
+                            or any(game.unresolved or game.overrides for game in inventory.dependencies[row.storage])]
     cleanup = args.flag("clean") or command == "orphans" and interactive(args) and any(
         item.reviewable for item in plan.assessments)
     progress(args, "Measuring storage entries…")
