@@ -49,6 +49,7 @@ class Shortcut:
     options: str = field(repr=False)
     icon: str = ""
     shortcut_path: str = ""
+    last_played: int = 0
 
     @property
     def key(self):
@@ -71,6 +72,16 @@ class Manifest:
     title: str
     library: Path
     path: Path
+    last_played: int = 0
+
+
+def played_time(value):
+    try:
+        # LastPlayTime can be stored in a signed 32-bit KeyValues field.
+        value = int(value)
+        return value if 0 < value < 2**32 else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 @dataclass
@@ -172,7 +183,8 @@ def identity(st):
 
 def discover(roots=(), libraries=(), *, names=False, deep=False):
     found = Discovery()
-    candidates = roots or (Path.home() / ".local/share/Steam", Path.home() / ".steam/steam")
+    candidates = roots or (Path.home() / ".local/share/Steam", Path.home() / ".steam/steam",
+                           Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam")
     library_set = set()
     expected = {}
     for candidate in candidates:
@@ -225,7 +237,8 @@ def discover(roots=(), libraries=(), *, names=False, deep=False):
                               ("appname", "exe", "startdir", "launchoptions", "icon", "shortcutpath")]
                     if not all(isinstance(value, str) for value in fields) or not fields[0] or not fields[1]:
                         raise ValueError("Incomplete shortcut record")
-                    found.shortcuts.append(Shortcut(root, user.name, slot, appid(row.get("appid")), *fields))
+                    found.shortcuts.append(Shortcut(root, user.name, slot, appid(row.get("appid")), *fields,
+                                                    last_played=played_time(row.get("lastplaytime"))))
                 except ValueError as exc:
                     found.issue(exc, shortcut_file)
             grid = config / "grid"
@@ -286,7 +299,7 @@ def scan_library(found, library, expected):
                 raise ValueError("Invalid or inconsistent ACF fields")
             install = steamapps / "common" / dirname
             local.add(identifier)
-            found.manifests.append(Manifest(identifier, title, library, install))
+            found.manifests.append(Manifest(identifier, title, library, install, played_time(row.get("lastplayed"))))
         except (ValueError, AttributeError, KeyError, TypeError) as exc:
             found.issue(f"Invalid app manifest: {exc}", path)
     if set(expected) - local:

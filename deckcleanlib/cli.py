@@ -9,16 +9,17 @@ import sys
 import traceback
 
 from . import __version__, saves
+from .catalog import FILTERS, KINDS, SORTS, Catalogue, Volumes, duplicate_groups, filtered
 from .fs import Refusal, directory, mounts, no_mounts
-from .inventory import Inventory, Meter, external_installation, inside
+from .inventory import Inventory, Meter, game_installations, inside
 from .processes import running, snapshot
-from .removal import GAMING_MODE, execute, game_plan, orphan_plan, trash_location
+from .removal import GAMING_MODE, confirmation_steps, execute, game_plan, orphan_plan, trash_location
 from .state import State, read_json
 from .steam import appid, canonical, discover
 
 SCHEMA = 1
 COMMANDS = ("list", "search", "inspect", "remove", "orphans", "shaders", "prefixes",
-            "scan", "report", "backups", "restore", "doctor", "inventory")
+            "scan", "report", "backups", "restore", "doctor", "inventory", "duplicates")
 
 
 class Cancelled(Exception):
@@ -43,6 +44,8 @@ def options(parser):
     parser.add_argument("--steam-root", type=Path, metavar="PATH", help="Use this Steam root.", **kwargs)
     parser.add_argument("--library", type=Path, metavar="PATH", help="Include and filter by this library.", **kwargs)
     parser.add_argument("--user", metavar="STEAM_USER_ID", help="Filter shortcuts by account.", **kwargs)
+    parser.add_argument("--rom-root", type=Path, action="append", metavar="PATH",
+                        help="Treat ROMs under this custom directory as microSD ROMs.", **kwargs)
     parser.add_argument("--backup-dir", type=Path, metavar="PATH", help="Use an alternative save backup directory.",
                         **kwargs)
 
@@ -66,6 +69,7 @@ def parser():
         "restore": "Review and restore saved files.",
         "doctor": "Diagnose discovery, metadata and storage safety.",
         "inventory": "Inspect or clear local inventory history.",
+        "duplicates": "List shortcut and Steam title groups.",
     }
     for name in COMMANDS:
         command = commands.add_parser(name, help=descriptions[name], description=descriptions[name])
@@ -74,10 +78,22 @@ def parser():
             command.add_argument("title", nargs="?", help="Case-insensitive title fragment.")
             if name != "search":
                 command.add_argument("--appid", type=appid, metavar="ID", help="Select by stored shortcut AppID.")
-        if name in {"list", "search"}:
-            command.add_argument("--sort", choices=("size", "title", "appid"), default="size")
-        if name == "list":
-            command.add_argument("--all", action="store_true", help="Include installed Steam games.")
+        if name in {"list", "search", "duplicates"}:
+            command.add_argument("--sort", choices=SORTS, default="size")
+            order = command.add_mutually_exclusive_group()
+            order.add_argument("--ascending", action="store_true")
+            order.add_argument("--descending", action="store_true")
+            source = command.add_mutually_exclusive_group()
+            source.add_argument("--all", action="store_true", help="Include installed Steam games.")
+            source.add_argument("--steam-only", action="store_true")
+            source.add_argument("--non-steam-only", action="store_true")
+            for key, option in (("hide_roms", "exclude-sd-roms"), ("internal", "internal-only"),
+                                ("microsd", "microsd-only"), ("recoverable_only", "recoverable-only"),
+                                ("missing", "missing-only"), ("with_prefix", "with-prefix")):
+                command.add_argument("--" + option, dest=key, action="store_true", help=FILTERS[key])
+            command.add_argument("--fuzzy", action="store_true", help="Match approximate titles in search.")
+        if name == "duplicates":
+            command.add_argument("--broad", action="store_true", help="Include edition and region variants.")
         if name in {"orphans", "shaders", "prefixes"}:
             command.add_argument("--clean", action="store_true", help="Enter interactive selection for cleanup.")
         if name in {"doctor", "report", "scan", "orphans", "shaders", "prefixes"}:
@@ -100,7 +116,7 @@ def validate(top, args):
     removal = args.command in (None, "remove", "orphans", "shaders", "prefixes")
     if not removal and any(args.flag(name) for name in ("trash", "permanent", "backup_saves", "no_backup")):
         top.error("Removal and backup preferences require a cleanup command")
-    if args.flag("dry_run") and not removal and args.command not in {"restore", "list", "search"}:
+    if args.flag("dry_run") and not removal and args.command not in {"restore", "list", "search", "duplicates"}:
         top.error("--dry-run requires a cleanup, restore, list or search command")
     if args.flag("clean") and (args.flag("json") or args.flag("dry_run")):
         top.error("--clean requires an interactive terminal and cannot be combined with --json or --dry-run")
@@ -111,6 +127,8 @@ def validate(top, args):
             top.error("The title must contain non-whitespace characters")
     if args.command == "inventory" and args.action == "clear" and args.flag("json"):
         top.error("Clearing inventory requires an interactive terminal")
+    if args.flag("internal") and args.flag("microsd"):
+        top.error("--internal-only and --microsd-only are mutually exclusive")
     if args.flag("user"):
         try:
             number = int(args.user)
@@ -227,19 +245,12 @@ def game_data(inventory, game, meter, detailed=False):
     plan = game_plan(inventory, game)
     data = inventory.shortcut_identifiers(game)
     managed = {item.path for item in game.links}
-    external = external_installation(game, managed)
+    external, installations = game_installations(inventory, game, managed)
+    if external:
+        installations.add(external)  # Preserve the existing CLI breakdown.
     paths = managed | ({external} if external else set())
     permitted = [item.storage.path for item in plan.assessments if item.reviewable]
     shared = [item.storage.path for item in plan.assessments if item.classification in ("SHARED", "PROTECTED")]
-    installations = {external} if external else set()
-    for storage, associations in game.links.items():
-        if any(row["role"] == "installation" for row in associations) and game.exe:
-            profile = inventory.profile(storage)
-            # Unverified or overlapping directories should not inflate the
-            # installation size estimate.
-            matches = [item.path for item in profile.installations if inside(game.exe.resolve(), item.path)]
-            if matches:
-                installations.add(max(matches, key=lambda path: len(path.parts)))
     installation_bytes = meter(installations)["allocated_bytes"]
     prefix_bytes = meter(item.path for item in game.links if item.kind == "prefix")["allocated_bytes"]
     nested_installation = meter(path for path in installations if any(inside(path, parent) for parent in managed))
@@ -305,140 +316,163 @@ def print_games(data):
     say(f"Estimated eligible recovery {human(data['estimated_recovery'])}")
 
 
-def print_game(data):
-    say(f"{data['title']} · AppID {data['appid']} · account {data['account']}")
-    say(f"Executable  {data['executable'] or 'unresolved'}")
-    say(f"Working directory  {data['working_directory'] or 'unspecified'}")
-    say(f"Launch method  {data['launch_kind']}")
-    say("Launch arguments  " + ("[redacted]" if data["launch_options"]["present"] else "none"))
+def print_game(data, *, emit=say, save_limit=8):
+    emit(f"{data['title']} · AppID {data['appid']} · account {data['account']}")
+    emit(f"Executable  {data['executable'] or 'unresolved'}")
+    emit(f"Working directory  {data['working_directory'] or 'unspecified'}")
+    emit(f"Launch method  {data['launch_kind']}")
+    emit("Launch arguments  " + ("[redacted]" if data["launch_options"]["present"] else "none"))
     for key, path in data["launch_options"]["prefix_overrides"].items():
-        say(f"  {key}  {path}")
+        emit(f"  {key}  {path}")
     if data["external_installation"]:
-        say(f"External storage (report-only) {human(data['external_size']['allocated_bytes'])}")
-        say(f"  {data['external_installation']}")
+        emit(f"External storage (report-only) {human(data['external_size']['allocated_bytes'])}")
+        emit(f"  {data['external_installation']}")
     for path in data["expected_launch_prefixes"]:
-        say(f"Expected launch prefix  {path}")
+        emit(f"Expected launch prefix  {path}")
     for row in data["storage"]:
-        print_item(row)
+        print_item(row, emit=emit)
         for evidence in row["associations"]:
-            say(f"  {evidence['role']} · {evidence['confidence']} · {evidence['evidence']}")
+            emit(f"  {evidence['role']} · {evidence['confidence']} · {evidence['evidence']}")
         for other in row["other_shortcuts"]:
-            say(f"  Also referenced by {other['title']} (account {other['account']})")
-        for path in row.get("potential_save_files", [])[:8]:
-            say(f"  Potential save  {path}")
+            emit(f"  Also referenced by {other['title']} (account {other['account']})")
+        for path in row.get("potential_save_files", [])[:save_limit]:
+            emit(f"  Potential save  {path}")
         if "backup_logical_bytes" in row:
-            say(f"  Backup candidates {len(row['potential_save_files'])} · "
+            emit(f"  Backup candidates {len(row['potential_save_files'])} · "
                 f"{human(row['backup_logical_bytes'])} logical")
-        print_user_data(row.get("unbacked_user_data", ()))
+        print_user_data(row.get("unbacked_user_data", ()), emit=emit)
         for warning in row.get("save_warnings", []):
-            say(f"  {warning}")
+            emit(f"  {warning}")
     for warning in data["warnings"] + data["size"]["measurement_warnings"]:
-        say(warning)
+        emit(warning)
     if data["related_installers"]:
-        say("Related installer shortcuts  " + ", ".join(data["related_installers"]))
-    say("Running process IDs  " + (", ".join(map(str, data["running_pids"])) or "none detected"))
+        emit("Related installer shortcuts  " + ", ".join(data["related_installers"]))
+    emit("Running process IDs  " + (", ".join(map(str, data["running_pids"])) or "none detected"))
     if data["unreadable_pids"]:
-        say("Some processes could not be verified.")
-    say(f"Estimated eligible recovery  {human(data['estimated_safely_recoverable'])}")
+        emit("Some processes could not be verified.")
+    emit(f"Estimated eligible recovery  {human(data['estimated_safely_recoverable'])}")
 
 
-def print_item(row, index=""):
+def print_item(row, index="", *, emit=say):
     size = f" · {human(row['size']['allocated_bytes'])}" if row["size"] is not None else ""
-    say(f"{index}{row['kind']} · {row['classification']} · {row['title']}{size}")
-    say(f"  {row['path']}")
+    emit(f"{index}{row['kind']} · {row['classification']} · {row['title']}{size}")
+    emit(f"  {row['path']}")
     for reason in row["reasons"]:
-        say(f"  {reason}")
+        emit(f"  {reason}")
     if "installation_profile" in row:
-        print_installation_profile(row["installation_profile"])
+        print_installation_profile(row["installation_profile"], emit=emit)
     if row["prefix_confirmation"]:
-        say("  Whole-prefix review requires confirmation of this exact path.")
+        emit("  Whole-prefix review requires confirmation of this exact path.")
     if row["size"]:
         for warning in row["size"]["measurement_warnings"]:
-            say(f"  {warning}")
+            emit(f"  {warning}")
 
 
-def print_installation_profile(profile):
-    say(f"  Prefix ownership  {profile['ownership']}")
+def print_installation_profile(profile, *, emit=say):
+    emit(f"  Prefix ownership  {profile['ownership']}")
     for installation in profile["installations"]:
-        say(f"  Installation  {installation['path']}")
+        emit(f"  Installation  {installation['path']}")
         for evidence in installation["evidence"]:
-            say(f"    {evidence}")
+            emit(f"    {evidence}")
     if profile["physical_user_file_count"]:
-        say(f"  Physical user or application data files  {profile['physical_user_file_count']}")
+        emit(f"  Physical user or application data files  {profile['physical_user_file_count']}")
     for reason in profile["issues"]:
-        say(f"  {reason}")
+        emit(f"  {reason}")
     for warning in profile["skipped_links"]:
-        say(f"  {warning}")
+        emit(f"  {warning}")
+
+
+def listing_preferences(args):
+    kind = ("steam" if args.flag("steam_only") else "non-steam" if args.flag("non_steam_only") else
+            "all" if args.flag("all") or args.command == "duplicates" else "non-steam")
+    order = args.sort
+    return {"kind": kind, "sort": order, "descending": args.flag("descending") or
+            not args.flag("ascending") and order not in {"title", "appid", "location", "status"},
+            "fuzzy": args.flag("fuzzy"), **{key: args.flag(key) for key in FILTERS}}
 
 
 def list_games(inventory, args, meter):
-    games = game_matches(inventory, args, query=getattr(args, "title", None))
-    rows = [game_data(inventory, game, meter) for game in games]
-    all_paths = {item.path for game in games for item in game.links}
-    all_paths.update(Path(row["external_installation"]) for row in rows if row["external_installation"])
-    shared = set()
-    eligible = set()
-    for game in games:
-        for item in game_plan(inventory, game).assessments:
-            if item.classification in ("SHARED", "PROTECTED"):
-                shared.add(item.storage.path)
-            if item.reviewable:
-                eligible.add(item.storage.path)
-    if args.flag("all"):
-        lib = canonical(args.library) if args.flag("library") else None
-        for manifest in inventory.steam.manifests:
-            if lib and lib != manifest.library:
-                continue
-            paths = [item.path for item in inventory.by_id[manifest.appid] if item.kind != "artwork"]
-            if manifest.path.is_dir() and manifest.path.resolve() == manifest.path:
-                paths.append(manifest.path)
-            all_paths.update(paths)
-            rows.append({"title": manifest.title, "appid": manifest.appid, "kind": "steam",
-                         "size": meter(paths)})
-    if args.sort == "size":
-        key = lambda row: (-row["size"]["allocated_bytes"], row["title"].casefold())
-    elif args.sort == "title":
-        key = lambda row: (row["title"].casefold(), row["appid"])
+    prefs = listing_preferences(args)
+    lib = canonical(args.library) if args.flag("library") else None
+    catalogue = Catalogue(inventory, meter, Volumes(args.flag("rom_root") or ()),
+                          games=game_matches(inventory, args) if prefs["kind"] != "steam" else [],
+                          manifests=[item for item in inventory.steam.manifests if not lib or lib == item.library]
+                          if prefs["kind"] != "non-steam" else [])
+    displayed, excluded = filtered(catalogue.rows, prefs, getattr(args, "title", None) or "")
+    unique, protected, recovery = catalogue.aggregate(displayed)
+    steam_count = sum(row.kind == "steam" for row in displayed)
+    if args.command == "duplicates":
+        groups = duplicate_groups(displayed, args.broad)
+        rows = [{"title": key, "copies": len(group), "allocated_bytes": catalogue.aggregate(group)[0],
+                 "entries": [{"title": row.title, "appid": row.appid, "kind": row.kind,
+                              "account": row.source.shortcut.account if row.kind == "non-steam" else None,
+                              "location": row.location} for row in group]}
+                for key, group in groups.items()]
+        def render_groups(data):
+            for row in data["duplicates"]:
+                say(f"{row['title']} · {row['copies']} copies · {human(row['allocated_bytes'])} allocated")
+                if args.flag("verbose"):
+                    for entry in row["entries"]:
+                        say(f"  {entry['title']} · {entry['kind']} · {entry['appid']} · {entry['location']}")
+            say(f"{len(data['duplicates'])} duplicate group(s)")
+        output(args, {"duplicates": rows, "broad": args.broad, "complete": inventory.steam.complete}, render_groups)
+        return
+    if args.flag("json") or args.flag("verbose"):
+        rows = []
+        for row in displayed:
+            item = (game_data(inventory, row.source, meter) if row.kind != "steam" else
+                    {"title": row.title, "appid": row.appid, "kind": "steam", "size": meter(row.paths)})
+            item.update(added=row.added, added_source=row.date_source, first_seen=row.first_seen,
+                        last_played=row.played, location=row.location, partial_size=row.partial,
+                        status=row.status, rom_paths=list(map(str, row.roms)))
+            rows.append(item)
+        output(args, {"games": rows, "non_steam_count": len(rows) - steam_count,
+                      "non_steam_executables_found": sum(row.kind == "non-steam" and not row.missing
+                                                         for row in displayed),
+                      "associated_size": meter({path for row in displayed for path in row.paths}),
+                      "shared_size": meter({item.storage.path for row in displayed if row.kind == "non-steam"
+                                           for item in game_plan(inventory, row.source).assessments
+                                           if item.classification in ("SHARED", "PROTECTED")}),
+                      "estimated_recovery": recovery, "sd_roms_excluded": excluded,
+                      "complete": inventory.steam.complete}, print_games)
     else:
-        key = lambda row: (row["appid"], row["title"].casefold())
-    rows.sort(key=key)
-    output(args, {"games": rows, "non_steam_count": len(games),
-                  "non_steam_executables_found": sum(not game.missing for game in games),
-                  "associated_size": meter(all_paths),
-                  "shared_size": meter(shared),
-                  "estimated_recovery": meter(eligible)["estimated_reclaimable_bytes"],
-                  "complete": inventory.steam.complete}, print_games)
+        say(f"{len(displayed) - steam_count} non-Steam shortcut(s) · {steam_count} Steam game(s)"
+            f" · {excluded} microSD ROM(s) excluded")
+        for row in displayed:
+            total = (human(row.size) + (" partial" if row.partial else "")) if row.paths else "unknown size"
+            say(f"{row.title} · {total} · {human(row.recoverable)} eligible · {row.appid} · {row.status}")
+        say(f"Unique {human(unique)} allocated · {human(protected)} protected · {human(recovery)} eligible")
 
 
-def print_user_data(groups):
+def print_user_data(groups, *, emit=say):
     if groups:
-        say("Physical user files outside the proposed save backup")
+        emit("Physical user files outside the proposed save backup")
         for group in groups:
-            say(f"  {group['path']} · {group['files']} file(s) · "
+            emit(f"  {group['path']} · {group['files']} file(s) · "
                 f"{human(group['logical_bytes'])} logical · {human(group['allocated_bytes'])} allocated")
 
 
-def print_review(review, backup):
-    say("Exact paths selected")
+def print_review(review, backup, *, emit=say):
+    emit("Exact paths selected")
     for path in review["paths"]:
-        say(f"  {path}")
-    say(f"Estimated recovery  {human(review['size']['estimated_reclaimable_bytes'])}")
+        emit(f"  {path}")
+    emit(f"Estimated recovery  {human(review['size']['estimated_reclaimable_bytes'])}")
     for warning in review["size"]["measurement_warnings"]:
-        say(warning)
+        emit(warning)
     for prefix, rows in review["save_candidates"].items():
-        say(f"Potential save files  {len(rows['files'])} · {human(rows['logical_bytes'])} logical")
-        say(f"  {prefix}")
+        emit(f"Potential save files  {len(rows['files'])} · {human(rows['logical_bytes'])} logical")
+        emit(f"  {prefix}")
         for warning in rows["warnings"]:
-            say(f"  {warning}")
+            emit(f"  {warning}")
     if review["save_candidates"]:
-        say("Save discovery is heuristic. " + ("Verified backup required for detected files." if backup
+        emit("Save discovery is heuristic. " + ("Verified backup required for detected files." if backup
                                                   else "Save backup is disabled. Save data may be lost."))
     for groups in review["unbacked_user_data"].values():
-        print_user_data(groups)
+        print_user_data(groups, emit=emit)
     if review["running_pids"]:
-        say(f"Associated processes are running  {review['running_pids']}")
+        emit(f"Associated processes are running  {review['running_pids']}")
     if review["unreadable_pids"]:
-        say(f"Process state could not be verified  {review['unreadable_pids']}")
+        emit(f"Process state could not be verified  {review['unreadable_pids']}")
 
 
 def selection(plan, rows, orphan=False):
@@ -532,26 +566,17 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
             for prefix, rows in review["save_candidates"].items():
                 for relative in rows["files"]:
                     say(Path(prefix) / relative)
-    if not backup and review["save_candidates"] and prompt("Type SKIP BACKUP to accept possible save loss: ") != "SKIP BACKUP":
-        raise Cancelled("Removal cancelled.")
-    verb = "PERMANENTLY DELETE" if mode == "permanent" else "TRASH"
-    confirmed_prefixes = []
-    for path in sorted(plan.prefix_confirmations):
-        say(f"Review all detected installations in {path}")
-        print_installation_profile(plan.prefix_profiles[inventory.by_path[path]].details())
-        token = f"{verb} PREFIX {safe(path)}"
-        if prompt(f"Type {token} to confirm this whole prefix, or q to cancel: ") != token:
+    confirmed_prefixes, acknowledged_user_data = [], []
+    for kind, path, token in confirmation_steps(plan, mode, backup, safe):
+        if kind == "prefix":
+            say(f"Review all detected installations in {path}")
+            print_installation_profile(plan.prefix_profiles[inventory.by_path[path]].details())
+        if prompt(f"Type {token} to confirm, or q to cancel: ") != token:
             raise Cancelled("Removal cancelled.")
-        confirmed_prefixes.append(path)
-    acknowledged_user_data = []
-    for path in sorted(plan.user_data_confirmations):
-        token = f"ACKNOWLEDGE USER DATA {safe(path)}"
-        if prompt(f"Type {token} to proceed with unbacked files, or q to cancel: ") != token:
-            raise Cancelled("Removal cancelled.")
-        acknowledged_user_data.append(path)
-    token = f"{verb} {plan.token}"
-    if prompt(f"Type {token} to confirm, or q to cancel: ") != token:
-        raise Cancelled("Removal cancelled.")
+        if kind == "prefix":
+            confirmed_prefixes.append(path)
+        elif kind == "data":
+            acknowledged_user_data.append(path)
     progress(args, "Revalidating metadata, processes and reviewed paths…")
     result = execute(plan, selected, refresh, state, mode=mode, backup=backup,
                      backup_folder=saves.backup_root(args.flag("backup_dir")),
@@ -577,12 +602,12 @@ def removal_flow(inventory, plan, args, state, refresh, meter, *, orphan=False):
     return {"complete": 0, "interrupted": 3, "failed": 1}[result["status"]]
 
 
-def doctor(steam, args, folder, state):
+def doctor(steam, args, folder, state, *, emit=say, inventory=None):
     available = [str(path) for path, present in steam.libraries.items() if present]
     unavailable = [str(path) for path, present in steam.libraries.items() if not present]
     diagnostics = steam.diagnostics
-    shortcut_counts, shortcut_issues = Inventory(steam).shortcut_diagnostics()
-    if args.redacted:
+    shortcut_counts, shortcut_issues = (inventory or Inventory(steam)).shortcut_diagnostics()
+    if args.flag("redacted"):
         shortcut_issues = [{"kind": item["kind"], "reasons": item["reasons"], "recognised": item["recognised"],
                             "blocks_globally": False, "affected_storage": len(item["affected_storage"]),
                             "orphan_prefix_review": item["orphan_prefix_review"]} for item in shortcut_issues]
@@ -616,14 +641,14 @@ def doctor(steam, args, folder, state):
                     not trash.stat().st_mode & 0o077)
         except (Refusal, OSError, RuntimeError):
             pass
-        trash_volumes.append({"library": "[redacted]" if args.redacted else str(library),
+        trash_volumes.append({"library": "[redacted]" if args.flag("redacted") else str(library),
                               "likely_writable": ready})
     _, unreadable = snapshot()
     data = {"complete": steam.complete,
-            "steam_roots": len(steam.roots) if args.redacted else list(map(str, steam.roots)),
-            "available_libraries": len(available) if args.redacted else available,
-            "unavailable_libraries": len(unavailable) if args.redacted else unavailable,
-            "accounts": len(steam.accounts) if args.redacted else
+            "steam_roots": len(steam.roots) if args.flag("redacted") else list(map(str, steam.roots)),
+            "available_libraries": len(available) if args.flag("redacted") else available,
+            "unavailable_libraries": len(unavailable) if args.flag("redacted") else unavailable,
+            "accounts": len(steam.accounts) if args.flag("redacted") else
             [{"root": str(root), "id": account} for root, account in sorted(steam.accounts)],
             "shortcuts": len(steam.shortcuts), "manifests": len(steam.manifests),
             "shortcut_counts": shortcut_counts, "shortcut_issues": shortcut_issues,
@@ -634,8 +659,8 @@ def doctor(steam, args, folder, state):
             "binary_vdf_errors": sum(Path(row["path"]).name in {"shortcuts.vdf", "appinfo.vdf"}
                                      for row in diagnostics),
             "diagnostics": [{"blocking": row["blocking"], "message": "Discovery issue (details redacted)"}
-                            for row in diagnostics] if args.redacted else diagnostics,
-            "backup_directory": "[redacted]" if args.redacted else str(folder),
+                            for row in diagnostics] if args.flag("redacted") else diagnostics,
+            "backup_directory": "[redacted]" if args.flag("redacted") else str(folder),
             "backup_directory_writable": backup_check,
             "trash": trash_volumes,
             "unreadable_same_user_processes": len(unreadable),
@@ -650,37 +675,37 @@ def doctor(steam, args, folder, state):
                            ("unavailable_libraries", "Unavailable libraries"), ("accounts", "Steam accounts")):
             entries = value[key]
             if isinstance(entries, list):
-                say(f"{label}  {len(entries)}")
+                emit(f"{label}  {len(entries)}")
                 for entry in entries:
-                    say(f"  {entry['id']}  {entry['root']}" if isinstance(entry, dict) else f"  {entry}")
+                    emit(f"  {entry['id']}  {entry['root']}" if isinstance(entry, dict) else f"  {entry}")
             else:
-                say(f"{label}  {entries}")
+                emit(f"{label}  {entries}")
         for key in ("shortcuts", "manifests", "compatibility_mappings", "prefixes", "shader_caches",
                     "binary_vdf_errors", "incomplete_operations", "backup_directory",
                     "backup_directory_writable", "unreadable_same_user_processes", "optional_dependencies"):
-            say(f"{key.replace('_', ' ').capitalize()}  {value[key]}")
+            emit(f"{key.replace('_', ' ').capitalize()}  {value[key]}")
         for key, count in value["shortcut_counts"].items():
-            say(f"Shortcuts · {key}  {count}")
+            emit(f"Shortcuts · {key}  {count}")
         for issue in value["shortcut_issues"]:
             label = (f"{issue['title']} (AppID {issue['appid']}, account {issue['account']})"
                      if "title" in issue else "Shortcut details redacted")
             recognised = f" · recognised {issue['recognised']}" if issue["recognised"] else ""
-            say(f"{label} · {issue['kind']}{recognised} · scoped review")
+            emit(f"{label} · {issue['kind']}{recognised} · scoped review")
             for reason in issue["reasons"]:
-                say(f"  {reason}")
+                emit(f"  {reason}")
             if isinstance(issue["affected_storage"], list):
                 for affected in issue["affected_storage"]:
-                    say(f"  {affected['path']} · {', '.join(affected['evidence'])}")
+                    emit(f"  {affected['path']} · {', '.join(affected['evidence'])}")
             if issue["orphan_prefix_review"]:
-                say("  Unreferenced prefixes require whole-prefix review.")
+                emit("  Unreferenced prefixes require whole-prefix review.")
         for entry in value["trash"]:
-            say(f"Trash  {entry['library']} · {'likely available' if entry['likely_writable'] else 'unavailable'}")
+            emit(f"Trash  {entry['library']} · {'likely available' if entry['likely_writable'] else 'unavailable'}")
         for issue in value["diagnostics"]:
-            say(issue["message"])
+            emit(issue["message"])
             if issue.get("path"):
-                say(f"  {issue['path']}")
+                emit(f"  {issue['path']}")
         if value["disabled_features"]:
-            say("Disabled by discovery or process checks  " + ", ".join(value["disabled_features"]))
+            emit("Disabled by discovery or process checks  " + ", ".join(value["disabled_features"]))
     output(args, data, render)
     return 0 if steam.complete else 1
 
@@ -706,13 +731,7 @@ def restore(inventory, args, folder, state, refresh):
             return 0
         identifier = choose(lately, lambda row: f"{row['id']} · {row['created']} · {human(row['bytes'])}",
                             "Select backup")["id"]
-    manifest, plan = saves.restore_plan(folder, identifier, inventory)
-    prefixes = [Path(row["original"]) for row in manifest["prefixes"]]
-    for prefix in prefixes:
-        no_mounts(prefix, mounts())
-    hits, unknown = running(prefixes, {int(prefix.name) for prefix in prefixes})
-    data = {"backup_id": identifier, "files": [str(row[1]) for row in plan],
-            "logical_bytes": manifest["bytes"], "running_pids": hits, "unreadable_pids": unknown}
+    data, plan, prefixes = restore_review(inventory, folder, identifier)
     def render(value):
         say(f"Restore {len(value['files'])} file(s) · {human(value['logical_bytes'])}")
         for name in value["files"]:
@@ -722,10 +741,26 @@ def restore(inventory, args, folder, state, refresh):
         return 0
     if not interactive(args):
         raise Refusal("Restore requires a terminal on stdin and stdout.")
-    if hits or unknown:
+    if data["running_pids"] or data["unreadable_pids"]:
         raise Refusal("Associated processes are running or process state could not be verified.")
     if prompt(f"Type RESTORE {identifier} to confirm, or q to cancel: ") != f"RESTORE {identifier}":
         raise Cancelled("Restore cancelled.")
+    say(f"Restored {restore_confirmed(folder, identifier, plan, prefixes, state, refresh)} file(s).")
+    return 0
+
+
+def restore_review(inventory, folder, identifier):
+    manifest, plan = saves.restore_plan(folder, identifier, inventory)
+    prefixes = [Path(row["original"]) for row in manifest["prefixes"]]
+    for prefix in prefixes:
+        no_mounts(prefix, mounts())
+    hits, unknown = running(prefixes, {int(prefix.name) for prefix in prefixes})
+    data = {"backup_id": identifier, "files": [str(row[1]) for row in plan],
+            "logical_bytes": manifest["bytes"], "running_pids": hits, "unreadable_pids": unknown}
+    return data, plan, prefixes
+
+
+def restore_confirmed(folder, identifier, plan, prefixes, state, refresh):
     if os.geteuid() == 0:
         raise Refusal("Run restoration as the deck user, without sudo.")
     with state.lock():
@@ -737,8 +772,7 @@ def restore(inventory, args, folder, state, refresh):
         hits, unknown = running(prefixes, {int(prefix.name) for prefix in prefixes})
         if hits or unknown:
             raise Refusal("Process state changed. Review a new plan.")
-        say(f"Restored {saves.restore_files(current)} file(s).")
-    return 0
+        return saves.restore_files(current)
 
 
 def load_history(state):
@@ -753,7 +787,8 @@ def run(args):
     command = args.command
     if command is None:
         if interactive(args):
-            return menu(args)
+            from .tui import launch
+            return launch(args)
         command = "list"
         args = Arguments(**{**vars(args), "command": command, "sort": "size"})
     state = State()
@@ -786,7 +821,7 @@ def run(args):
     if command == "doctor":
         return doctor(discover(roots, libraries, names=True, deep=args.flag("deep")), args, folder, state)
     steam = refresh()
-    if not args.flag("json"):
+    if not args.flag("json") and (command not in {"list", "search", "duplicates"} or args.flag("verbose")):
         for problem in steam.diagnostics:
             prefix = "Incomplete discovery" if problem["blocking"] else "Advisory"
             print(safe(f"{prefix}: {problem['message']}"), file=sys.stderr)
@@ -801,7 +836,7 @@ def run(args):
             print(safe(f"Inventory was not updated: {exc}"), file=sys.stderr)
             if command == "scan":
                 return 1
-    if command in {"list", "search"}:
+    if command in {"list", "search", "duplicates"}:
         progress(args, "Measuring associated allocated storage…")
         list_games(inventory, args, meter)
         return 0 if steam.complete else 1

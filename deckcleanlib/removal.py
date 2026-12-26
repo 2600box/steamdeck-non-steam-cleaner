@@ -97,6 +97,18 @@ class Plan:
         return running(paths, identifiers, self.executable)
 
 
+def confirmation_steps(plan, mode, backup, path_label=str):
+    """Typed confirmations shared by the terminal frontends."""
+    verb = "PERMANENTLY DELETE" if mode == "permanent" else "TRASH"
+    if not backup and plan.reviewed:
+        yield "skip", None, "SKIP BACKUP"
+    for path in sorted(plan.prefix_confirmations):
+        yield "prefix", path, f"{verb} PREFIX {path_label(path)}"
+    for path in sorted(plan.user_data_confirmations):
+        yield "data", path, f"ACKNOWLEDGE USER DATA {path_label(path)}"
+    yield "final", None, f"{verb} {plan.token}"
+
+
 def game_plan(inventory, game):
     return Plan(inventory, [inventory.assess(storage, game) for storage in sorted(
         game.links, key=lambda item: (item.kind, str(item.path)))], game)

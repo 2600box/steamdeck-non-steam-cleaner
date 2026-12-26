@@ -31,6 +31,7 @@ class Game:
     shared: bool = False
     installer: bool = False
     missing: bool = False
+    launch_paths: tuple = ()
 
     @property
     def unresolved(self):
@@ -101,6 +102,7 @@ class Inventory:
                                             game.exe.stem, re.I))
         if game.working:
             launch.references.append((game.working, "working_directory", "Shortcut working directory references storage"))
+        game.launch_paths = tuple(dict.fromkeys(path for path, _, _ in launch.references))
         for raw, role, reason in launch.references:
             for path in reference_paths(raw):
                 for ancestor in (path, *path.parents):
@@ -401,3 +403,17 @@ def external_installation(game, roots):
             any(inside(path, root) for root in roots)):
         return path
     return parent
+
+
+def game_installations(inventory, game, managed):
+    external = external_installation(game, managed)
+    # A launcher, ROM player or isolated executable is measured as a file
+    # association. Its containing application tree is still unknown.
+    locations = {external} if external and external != real(game.exe) else set()
+    for storage, associations in game.links.items():
+        if game.exe and any(row["role"] == "installation" for row in associations):
+            matches = [item.path for item in inventory.profile(storage).installations
+                       if inside(real(game.exe), item.path)]
+            if matches:
+                locations.add(max(matches, key=lambda path: len(path.parts)))
+    return external, locations

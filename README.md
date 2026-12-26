@@ -13,7 +13,7 @@ as your regular user. All deckclean commands work offline.
 Run these commands after signing in as the `deck` user.
 
 ```sh
-git clone --branch feature/deckclean https://github.com/2600box/steamdeck-non-steam-cleaner.git SteamDeck-Non-Steam-Cleaner
+git clone https://github.com/2600box/steamdeck-non-steam-cleaner.git SteamDeck-Non-Steam-Cleaner
 cd SteamDeck-Non-Steam-Cleaner
 ./install.sh
 ~/bin/deckclean doctor
@@ -25,16 +25,77 @@ cd SteamDeck-Non-Steam-Cleaner
 The installer puts a self-contained executable in `~/bin`. Use
 `./install.sh --prefix "$HOME/.local"` to install into `~/.local/bin`.
 Run `deckclean` if the installation directory is already on your `PATH`.
-An SSH session must allocate a terminal for the menu and confirmations. For a
-one-off remote menu, use `ssh -t deck@steamdeck '~/bin/deckclean'` with your
+An SSH session must allocate a terminal for the browser and confirmations. For a
+one-off remote session, use `ssh -t deck@steamdeck '~/bin/deckclean'` with your
 Deck's hostname or IP address.
+
+## Full-screen library browser
+
+Run `deckclean` in an interactive terminal to open Games. The same browser
+works in an SSH session while Steam stays in Gaming Mode. It uses Python's
+standard-library curses support. If curses or a usable terminal is unavailable,
+deckclean opens the text menu in an interactive session. Piped commands stay
+in CLI mode.
+
+| Key | Action |
+| --- | --- |
+| ↑/↓ or `j`/`k` | Navigate rows |
+| ←/→ or `h`/`l` | Switch views |
+| Page Up / Page Down, Home / End | Scroll and jump |
+| Enter / Space | Inspect or expand a row / mark a row |
+| `/` / `~` | Search as you type / toggle fuzzy title matching |
+| `U` | Search across filters |
+| `S` / `B` / `N` | Sort and set direction / largest first / most recently added first |
+| `F` / `A` / `R` | Filters / cycle source / exclude microSD ROMs |
+| `D` / `V` | Duplicate titles / toggle the broader variant and alias view |
+| `X` | Review removal, or review restoration in Save backups |
+| F5 / `?` / Esc / `Q` | Refresh / help / back / quit |
+
+Games starts on non-Steam shortcuts with ROM entries visible. Filters cover the
+game source, storage device, reclaimable storage, missing executables and
+associated prefixes. Settings changes the visible columns and custom ROM
+roots. Sort, filters and preferred columns are saved locally. All discovered
+accounts and libraries still participate in safety checks when rows are hidden.
+
+Search accepts multiple words and ignores case, accents and punctuation.
+AppIDs, executable names, installation paths and launch options are indexed
+locally. Details show static launch references and option names. Arbitrary
+argument values stay redacted. If a game is missing, use `U`, check the Steam
+source with `A`, and review Diagnostics for inaccessible libraries or
+shortcut files. Steam entries are discovered from installed manifests.
+
+MicroSD ROM exclusion uses mounted block device information and ROM references
+under a `roms` directory. Add custom paths in Settings or supply
+`--rom-root /path/to/roms`. A standalone emulator with no ROM reference stays
+visible. Complex launch scripts may leave a ROM location uncertain.
+
+Duplicate titles groups normalised names across Steam and non-Steam entries.
+Open a group to review each copy, including its account, location and
+installation evidence. `V` switches to groups with edition or region
+variants, or alternative names tied to the same executable or ROM. Similar
+titles and shared paths are inspection evidence. Each eligible game is
+reviewed separately. Storage views support marking several components for a
+single reviewed operation.
+
+An allocated size beginning with `~` is partial or inferred. An unknown
+installation may still have measured artwork or shader storage. Date added is
+an estimate from the birth time of a manifest or associated Proton prefix
+(`~`) or a first observation after the initial inventory (`+`). Steam
+metadata does not consistently publish a per-game addition timestamp.
+Catalogue entries present at the baseline stay unknown without filesystem
+evidence. Last played is shown separately when Steam recorded it. Unknown
+values sort last.
 
 ## Listing and inspecting games
 
 ```sh
-deckclean                           # numbered menu
+deckclean                           # full-screen library browser
 deckclean list --sort size         # allocated size, largest first
 deckclean list --all --sort title  # also include Steam manifest games
+deckclean list --sort added --exclude-sd-roms
+deckclean list --steam-only --sort install --descending
+deckclean duplicates --all
+deckclean duplicates --broad --verbose
 deckclean search "resident evil"
 deckclean inspect "Resident Evil 2"
 deckclean inspect --appid 3245187291
@@ -42,7 +103,17 @@ deckclean scan                    # refresh inventory and list storage
 deckclean report > deck-storage.txt
 ```
 
-Use `--sort appid` to sort by stored AppID. `--user` accepts a numeric account
+List and search show one row per game. Use `--verbose` for component detail
+and warnings, or `--json` for automation. CLI sort fields are `size`, `install`,
+`recoverable`, `added`, `played`, `title`, `appid`, `location` and `status`.
+Use `--ascending` or `--descending` to set the direction. Source flags are
+`--all`, `--non-steam-only` and `--steam-only`. Other filters are
+`--exclude-sd-roms`, `--internal-only`, `--microsd-only`, `--recoverable-only`,
+`--missing-only` and `--with-prefix`. Search optionally accepts `--fuzzy`.
+Inspect and remove accept a case-insensitive title fragment and show a
+selection prompt for ambiguous titles.
+
+ `--user` accepts a numeric account
 ID or individual SteamID64 and filters shortcut results. `--library PATH`
 adds a library and filters relevant results and cleanup plans to it.
 `--steam-root PATH` chooses the Steam installation to discover. By default
@@ -265,12 +336,13 @@ or interruption, and **4** for a safety refusal.
 ## Updating and uninstalling
 
 ```sh
-git pull --ff-only
+git switch main
+git pull --ff-only origin main
 ./install.sh
-./install.sh --uninstall
 ```
 
-Use the same `--prefix` when updating or uninstalling a custom installation.
+Run `./install.sh --uninstall` to remove the installed command. Use the same
+`--prefix` when updating or uninstalling a custom installation.
 User data remains available after uninstall. Remove the backup directory,
 inventory and journal explicitly if you intend to discard them.
 

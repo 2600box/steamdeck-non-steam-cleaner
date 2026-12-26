@@ -14,7 +14,9 @@ separate legacy reporter.
 | `fs` | Walk directory descriptors without symlinks and validate inode and mount identities |
 | `saves` | Find save candidates, verify copies and plan exclusive restoration |
 | `state` | Lock, atomically store inventory and journal operations |
-| `cli` | Validate options, select rows, confirm actions and render results |
+| `catalog` | Index games for display, search and sorting, estimate dates and classify ROM locations |
+| `cli` | Validate command-line options, format details and expose scriptable workflows |
+| `tui` | Render full-screen views and invoke the same review, confirmation and execution APIs |
 
 ## JSON schema version 1
 
@@ -31,6 +33,7 @@ are strings.
 | Command | Main fields |
 | --- | --- |
 | `list`, `search` | `games`, `non_steam_count`, `non_steam_executables_found`, `associated_size`, `shared_size`, `estimated_recovery`, `complete` |
+| `duplicates` | `duplicates` with title, copy count, unique allocated bytes and individual entries |
 | `inspect` | Shortcut identity, paths, redacted `launch_options`, `storage`, `running_pids`, `unreadable_pids`, `estimated_safely_recoverable` |
 | `remove` | `game`, `storage`, `mode`, `backup_saves`, `review`, `complete` |
 | `orphans`, `prefixes`, `shaders`, `scan`, `report` | `storage`, `complete`, and either `counts`, `allocated`, `reviewable` or cleanup preferences for a dry run |

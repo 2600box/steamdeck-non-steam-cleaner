@@ -48,6 +48,16 @@ def read_json(path):
         return json.load(stream)
 
 
+def history_key(game):
+    shortcut = game.shortcut
+    return json.dumps([str(shortcut.root), shortcut.account, shortcut.appid,
+                       shortcut.title, str(game.exe)])
+
+
+def manifest_key(manifest):
+    return json.dumps([str(manifest.library), manifest.appid])
+
+
 class State:
     def __init__(self, path=None):
         self.path = path or xdg("XDG_STATE_HOME", ".local/state") / "deckclean"
@@ -86,10 +96,10 @@ class State:
         with self.lock("inventory"):
             data = self.history()
             now = timestamp()
+            baseline = bool(data.get("catalogue_baseline"))
             for game in inventory.games:
                 row = inventory.shortcut_identifiers(game)
-                key = json.dumps([row["steam_root"], row["account"], row["appid"],
-                                  row["title"], str(game.exe)])
+                key = history_key(game)
                 row.update(executable=str(game.exe) if game.exe else None, last_seen=now,
                            storage=sorted(str(s.path) for s in game.links),
                            associations=[{"path": str(s.path), "kind": s.kind, "evidence": ev}
@@ -99,10 +109,17 @@ class State:
                                for lib in inventory.steam.libraries
                            ])
                 previous = data["records"].get(key, {})
+                row["first_seen"] = previous.get("first_seen", now)
+                row["seen_after_baseline"] = previous.get("seen_after_baseline", baseline and not previous)
                 row["storage"] = sorted(set(previous.get("storage", ())) | set(row["storage"]))
                 data["records"][key] = row
+            steam = data.setdefault("steam_records", {})
+            for manifest in inventory.steam.manifests:
+                steam.setdefault(manifest_key(manifest), {"first_seen": now, "seen_after_baseline": baseline})
+            data["catalogue_baseline"] = True
             data["last_successful_scan"] = now
             atomic_json(self.path / "inventory.json", data)
+            inventory.history = data
 
     def clear(self):
         with self.lock("inventory"):

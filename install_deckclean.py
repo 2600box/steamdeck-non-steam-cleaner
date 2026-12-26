@@ -49,6 +49,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix=".deckclean-install-", dir=directory) as work:
         staging = Path(work) / "app"
         staging.mkdir()
+        # Include the catalogue and curses frontend in the same self-contained
+        # archive as all existing CLI and backend modules.
         shutil.copytree(source / "deckcleanlib", staging / "deckcleanlib",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         shutil.copyfile(source / "LICENSE", staging / "LICENSE")

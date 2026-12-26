@@ -7,6 +7,11 @@ import shlex
 
 from .prefix import LAUNCHER
 
+ROM_SUFFIXES = {".7z", ".zip", ".iso", ".cue", ".bin", ".chd", ".rvz", ".gcm", ".wbfs",
+                ".wad", ".nes", ".sfc", ".smc", ".gb", ".gbc", ".gba", ".nds", ".3ds",
+                ".n64", ".z64", ".v64", ".gen", ".md", ".sms", ".gg", ".pce", ".a26",
+                ".pbp", ".cso", ".gdi", ".m3u", ".xci", ".nsp", ".wua", ".wud", ".rpx",
+                ".adf", ".d64", ".rom", ".scummvm", ".p8", ".sfrom"}
 WRAPPERS = {"env", "gamemoderun", "mangohud", "gamescope"}
 INTERPRETER = re.compile(r"^(?:bash|sh|zsh|fish|dash|python(?:\d+(?:\.\d+)?)?|"
                          r"wine(?:64)?|bwrap|proton|steam-run|cmd\.exe|powershell\.exe)$", re.I)
@@ -62,6 +67,22 @@ def command_name(value):
     return name.removesuffix(".appimage") if name.endswith(".appimage") else name
 
 
+def option_labels(value):
+    """Show option names without disclosing arbitrary argument values."""
+    try:
+        tokens = split(value)
+    except ValueError:
+        return ()
+    names = []
+    for token in tokens:
+        key, sep, _ = token.partition("=")
+        if re.fullmatch(r"--?[A-Za-z][A-Za-z0-9_-]*", key) or sep and ASSIGN.fullmatch(token):
+            names.append(key)
+        elif token == "%command%":
+            names.append(token)
+    return tuple(dict.fromkeys(names))
+
+
 @dataclass
 class Launch:
     exe: Path = None
@@ -92,6 +113,21 @@ class Launch:
             # Flatpak's filesystem permissions accept a path followed by a mode.
             if key == "--filesystem":
                 value = re.sub(r":(?:ro|rw|create)$", "", value)
+            # Tokenise a shell command string again only when a launcher supplied
+            # it as an argument. Never interpret substitutions or source scripts.
+            shell_command = (index and re.fullmatch(r"-[a-z]*c[a-z]*", tokens[index - 1], re.I)
+                             and any(is_interpreter(item) for item in tokens[:index - 1]))
+            env_split = key == "--split-string" or (index and tokens[index - 1] in ("-S", "--split-string")
+                                                    and "env" in map(command_name, tokens[:index - 1]))
+            if shell_command or env_split:
+                try:
+                    self.record(split(value), depth + 1)
+                except ValueError:
+                    self.issue("A nested shell command could not be tokenised.")
+                continue
+            # Expand only static current-user home spellings. No shell is run.
+            if value.startswith(("~/", "$HOME/", "${HOME}/")):
+                value = str(Path.home()) + value[value.index("/"):]
             direct = local_path(value)
             windows = PureWindowsPath(value) if value[:2].casefold() == "z:" else None
             if direct is None and key not in OVERRIDES and windows and windows.root and ".." not in windows.parts[1:]:
@@ -110,22 +146,11 @@ class Launch:
                 self.references.append((direct, "argument", "Absolute launch argument references this storage"))
             elif value.startswith(("./", "../")) and self.working:
                 self.references.append((self.working / value, "argument", "Relative launch argument refers to this storage"))
-            elif value.casefold().endswith((".exe", ".sh", ".py", ".appimage")) and self.working:
+            elif Path(value).suffix.casefold() in ROM_SUFFIXES | {".exe", ".sh", ".py", ".appimage"} and self.working:
                 relative = local_path(value, self.working)
                 if relative is not None:
                     self.references.append((relative, "argument", "Launch argument under StartDir refers to this storage"))
 
-            # Tokenise a shell command string again only when a launcher supplied
-            # it as an argument. Never interpret substitutions or source scripts.
-            shell_command = (index and re.fullmatch(r"-[a-z]*c[a-z]*", tokens[index - 1], re.I)
-                             and any(is_interpreter(item) for item in tokens[:index - 1]))
-            env_split = key == "--split-string" or (index and tokens[index - 1] in ("-S", "--split-string")
-                                                    and "env" in map(command_name, tokens[:index - 1]))
-            if shell_command or env_split:
-                try:
-                    self.record(split(value), depth + 1)
-                except ValueError:
-                    self.issue("A nested shell command could not be tokenised.")
 
     def unwrap(self, tokens):
         tokens = list(tokens)
