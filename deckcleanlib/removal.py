@@ -1,5 +1,5 @@
 """Reusable removal planning and the central destructive operation engine."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ from .fs import (DIRECTORY, Refusal, assert_entry, directory, erase_tree,
                  inode, mount_id, mounts, no_mounts, private_path, verify_tree)
 from .inventory import Assessment, Inventory, inside, measure
 from .processes import running, snapshot, storage_processes
+from .shortcut_edit import ShortcutEdit
 from .state import timestamp, xdg
 from .steam import directory_id, identity
 
@@ -30,6 +31,7 @@ class Plan:
     prefix_confirmations: set = field(default_factory=set)
     user_data_confirmations: set = field(default_factory=set)
     backup_reviewed: bool = True
+    edit: ShortcutEdit = None
 
     @property
     def executable(self):
@@ -39,14 +41,18 @@ class Plan:
     def token(self):
         return str(self.game.shortcut.appid) if self.game else "ORPHANS"
 
-    def review(self, selected, *, backup=True):
-        if not selected or len(set(selected)) != len(selected):
+    def review(self, selected, *, backup=True, remove_shortcut=False):
+        self.edit = None
+        self.parents.clear()
+        if remove_shortcut and self.game is None:
+            raise Refusal("Select an individual non-Steam game to remove a shortcut.")
+        if (not selected and not remove_shortcut) or len(set(selected)) != len(selected):
             raise Refusal("Select at least one distinct eligible entry.")
         allowed = {item.storage for item in self.assessments if item.reviewable}
         if not set(selected) <= allowed:
             raise Refusal("Only eligible entries from this plan can be removed.")
+        edit = ShortcutEdit.review(self.inventory, self.game) if remove_shortcut else None
         mounted = mounts()
-        self.parents.clear()
         self.reviewed.clear()
         self.prefix_profiles.clear()
         self.prefix_confirmations.clear()
@@ -66,6 +72,7 @@ class Plan:
                 if groups:
                     unbacked[storage.path] = groups
         hits, unknown = self.processes(selected)
+        self.edit = edit
         self.parents = parents
         self.reviewed = reviewed
         self.prefix_profiles = profiles
@@ -106,7 +113,10 @@ def confirmation_steps(plan, mode, backup, path_label=str):
         yield "prefix", path, f"{verb} PREFIX {path_label(path)}"
     for path in sorted(plan.user_data_confirmations):
         yield "data", path, f"ACKNOWLEDGE USER DATA {path_label(path)}"
-    yield "final", None, f"{verb} {plan.token}"
+    if plan.edit:
+        yield "shortcut", None, f"REMOVE SHORTCUT {plan.token}"
+    if plan.parents or not plan.edit:
+        yield "final", None, f"{verb} {plan.token}"
 
 
 def game_plan(inventory, game):
@@ -115,6 +125,11 @@ def game_plan(inventory, game):
 
 
 def orphan_plan(inventory, kind=None, library=None):
+    return Plan(inventory, storage_assessments(inventory, kind, library))
+
+
+def storage_assessments(inventory, kind=None, library=None, *, owners=None):
+    """Allow a browser to show game-specific eligibility without making a batch plan."""
     processes, unreadable = snapshot()
     hits = storage_processes(processes, inventory.steam.storage)
     rows = []
@@ -123,7 +138,7 @@ def orphan_plan(inventory, kind=None, library=None):
             continue
         if library and library != item.library:
             continue
-        result = inventory.assess(item)
+        result = inventory.assess(item, owners.get(item) if owners else None)
         if item in hits:
             result = Assessment(item, "ACTIVE", ["Associated processes are running (PIDs " +
                                 ", ".join(map(str, sorted(hits[item]))) + ")."], False)
@@ -131,8 +146,7 @@ def orphan_plan(inventory, kind=None, library=None):
             result = Assessment(item, "UNRESOLVED", ["Some process state is unreadable. Retry when accessible."],
                                 False)
         rows.append(result)
-    return Plan(inventory, rows)
-
+    return rows
 
 
 @contextmanager
@@ -204,6 +218,8 @@ def refresh(plan, selected, discover_again):
         if storage in plan.prefix_profiles and fresh.profile(current) != plan.prefix_profiles[storage]:
             raise Refusal(f"Installation evidence changed after review: {storage.path}. Review a new plan.")
     check_processes(plan, selected)
+    if plan.edit:
+        plan.edit.check()
     return fresh
 
 
@@ -333,13 +349,15 @@ def remove_one(inventory, storage, planned_parent, mode, identifier, journal, jo
 
 
 def execute(plan, selected, discover_again, state, *, mode="trash", backup=True, backup_folder=None,
-            confirmed_prefixes=(), acknowledged_user_data=()):
+            confirmed_prefixes=(), acknowledged_user_data=(), confirmed_shortcut=None):
     """Execute previously reviewed targets; callers must obtain explicit confirmation."""
     if os.geteuid() == 0:
         raise Refusal("Run destructive operations as the deck user, without sudo.")
     if mode not in {"trash", "permanent"}:
         raise Refusal("Choose Trash or permanent deletion.")
-    if not selected or set(selected) != set(plan.parents) or len(selected) != len(plan.parents):
+    if confirmed_shortcut != (plan.game.shortcut.key if plan.edit else None):
+        raise Refusal("Shortcut removal requires confirmation of the reviewed account and entry.")
+    if (not selected and not plan.edit) or set(selected) != set(plan.parents) or len(selected) != len(plan.parents):
         raise Refusal("Removal selection must match the reviewed plan.")
     if set(confirmed_prefixes) != plan.prefix_confirmations:
         raise Refusal("Whole-prefix removal requires explicit confirmation of each reviewed prefix path.")
@@ -358,7 +376,7 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
     if any(inside(state.path.resolve(), item.path) or inside(backup_folder.resolve(), item.path)
            for item in selected):
         raise Refusal("Selected storage contains the state or backup directory.")
-    with state.lock():
+    with state.lock(), ExitStack() as staging:
         fresh = refresh(plan, selected, discover_again)
         mounted = mounts()
         before = {}
@@ -384,6 +402,13 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
                 "acknowledged_user_data": [str(path) for path in sorted(plan.user_data_confirmations)]}
         state.journal(identifier, data)
         try:
+            if plan.edit:
+                backup_path = plan.edit.prepare(state, identifier)
+                data["shortcut"] = {"path": str(plan.edit.path), "account": plan.game.shortcut.account,
+                                    "appid": plan.game.shortcut.appid, "slot": plan.game.shortcut.slot,
+                                    "backup": str(backup_path), "status": "pending"}
+                state.journal(identifier, data)
+                commit_shortcut = staging.enter_context(plan.edit.stage(identifier))
             prefixes = list(plan.reviewed)
             if backup and any(files for files, _ in plan.reviewed.values()):
                 owner = plan.inventory.shortcut_identifiers(plan.game) if plan.game else None
@@ -404,6 +429,13 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
                 remove_one(fresh, storage, plan.parents[storage], mode, identifier, state.journal,
                            data, record)
                 state.journal(identifier, data)
+            if plan.edit:
+                # The shortcut remains authoritative for every storage re-check.
+                refresh(plan, [], discover_again)
+                data["shortcut"]["status"] = "committing"
+                state.journal(identifier, data)
+                commit_shortcut()
+                data["shortcut"]["status"] = "removed"
             data["status"] = "complete"
             data["estimated_reclaimable_bytes"] = estimate["estimated_reclaimable_bytes"]
         except KeyboardInterrupt:

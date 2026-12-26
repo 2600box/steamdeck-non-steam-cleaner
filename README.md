@@ -1,7 +1,7 @@
 # deckclean
 
-Review Steam Deck storage and remove eligible non-Steam game data over SSH while
-Steam stays in Gaming Mode. deckclean links shortcuts to their Proton prefixes,
+Review Steam Deck storage over SSH in Gaming Mode. To uninstall a non-Steam game
+and its shortcut together, exit Steam first. deckclean links shortcuts to their Proton prefixes,
 shader caches and Steam grid artwork. It also finds reviewed cleanup candidates
 left behind by Steam and non-Steam games.
 
@@ -49,6 +49,7 @@ in CLI mode.
 | `F` / `A` / `R` | Filters / cycle source / exclude microSD ROMs |
 | `D` / `V` | Duplicate titles / toggle the broader variant and alias view |
 | `X` | Review removal, or review restoration in Save backups |
+| `S` in Review components | Include or exclude the Steam shortcut |
 | F5 / `?` / Esc / `Q` | Refresh / help / back / quit |
 
 Games starts on non-Steam shortcuts with ROM entries visible. Filters cover the
@@ -142,6 +143,41 @@ because snapshots, reflinks, compression and other processes affect free space.
 
 ## Removing a game
 
+### Uninstall a non-Steam game from the browser
+
+1. Close the game. Switch to Desktop Mode and exit Steam completely. Leave
+   Steam and shortcut managers closed until the operation finishes.
+2. Run `deckclean` over SSH, or press F5 to refresh an existing session.
+   In Games, press `/` to find the game and press Enter to finish searching.
+   Press `X` on the game. A single Proton prefix with one registered owner
+   also opens that game's review.
+3. Press `S` to mark the shortcut. A star marks each selected component.
+   Check the account, AppID, installation prefix, any separate launch prefix,
+   shader caches and grid artwork. Space toggles individual components.
+   Use Enter to inspect a component. Protected items stay in place.
+4. Trash is the default and retains disk usage until purged. Press `T` for
+   permanent storage deletion. Save backup is enabled by default.
+5. Press `X` to preview selected paths and retained items. Verify the large
+   installation prefix is selected if you want to free its space. Press
+   `X` again, then type the requested confirmations. Esc cancels before execution.
+
+Removing only a shortcut leaves all files in place. When all storage is
+protected, press `S` on the explanation screen to review just the shortcut.
+Steam-managed games are inspection only. External games, ROMs, shared files,
+compatibility settings and unrelated account records are preserved.
+
+Before changing game data, deckclean saves a verified copy of the account's
+entire binary shortcut database under
+`${XDG_STATE_HOME:-$HOME/.local/state}/deckclean/shortcut-backups`.
+The result and journal give its exact path. This backup is mandatory even
+if you turn off save backups. The shortcut is removed last. A partial failure
+can leave some game data removed and the shortcut still registered.
+Inspect the journal before retrying. Restoring a whole database backup
+replaces subsequent shortcut changes for that account. Keep Steam closed
+and preserve the current database before attempting recovery.
+
+### Data-only commands
+
 ```sh
 deckclean remove "Resident Evil 2" --dry-run
 deckclean remove "Resident Evil 2" --trash
@@ -151,7 +187,7 @@ deckclean remove --appid 3987654321 --permanent
 Pick a numbered result when a title matches several entries. Then toggle
 component numbers and press Enter to review exact paths, save candidates and
 the estimated recovery. Type the displayed confirmation, including the
-AppID. For example, permanent deletion of shortcut `3987654321` requires
+AppID. For example, permanent deletion of data for shortcut `3987654321` requires
 `PERMANENTLY DELETE 3987654321`. Type `q` or press Ctrl+C to cancel before
 confirmation. If the game or launcher is running, close it and start a fresh review.
 
@@ -176,10 +212,9 @@ If a prefix holds multiple installations or ownership is uncertain, the
 game removal plan protects the whole prefix and shows the evidence. A verified
 separate launch prefix and independently owned cache can still be removed.
 
-After removing the data, remove the shortcut in **Gaming Mode → Select game →
-Manage → Remove non-Steam game from your library**. Follow the same steps for
-any obsolete installer shortcut you intend to remove. Steam's shortcut database
-and compatibility settings are read-only to deckclean.
+The CLI and unmarked shortcut row leave the Steam entry intact. You can
+remove it separately in Gaming Mode via **Manage → Remove non-Steam game
+from your library**.
 
 ## Cleaning leftover prefixes and shader caches
 
@@ -364,7 +399,7 @@ only. Older bulk deletion flags are refused before scanning. Use `--api` or
   scan limits require investigation. Proton and Wine builds can lay out
   runtime files differently. Script contents and dynamic dependencies are
   outside static shortcut inspection.
-- Steam can remain in Gaming Mode for inspection and eligible removal. Close
+- Steam can remain in Gaming Mode for inspection and data-only removal. Close
   the selected game or launcher and avoid starting or installing games during
   removal. Unreadable process state can block cleanup.
 - Save detection is heuristic and local. Some games use unconventional paths

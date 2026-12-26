@@ -19,7 +19,7 @@ from .catalog import (COLUMNS, FILTERS, KINDS, SORTS, Catalogue, Volumes, duplic
 from .fs import Refusal, directory, mounts
 from .inventory import Inventory, Meter, inside
 from .launch import option_labels
-from .removal import GAMING_MODE, Plan, confirmation_steps, execute, game_plan, orphan_plan
+from .removal import GAMING_MODE, Plan, confirmation_steps, execute, game_plan, storage_assessments
 from .state import State, atomic_json, read_json
 from .steam import canonical, discover
 
@@ -45,6 +45,7 @@ R    Toggle microSD ROM exclusion
 D    Duplicate titles
 V    Toggle variant groups in Duplicate titles
 X    Review a game or the selected storage
+S    In component review, include the shortcut (exit Steam first)
 F5    Refresh inventory and clear marks
 Esc    Return or cancel
 Q    Quit
@@ -499,15 +500,17 @@ class App:
                     for row in self.backups]
         else:
             if self.storage is None:
-                self.storage = self.screen.work("Assessing Proton storage",
-                                                lambda _: orphan_plan(self.inventory, library=self.library))
+                owners = {item: owner.source for item in self.inventory.steam.storage
+                          if (owner := self.prefix_owner(item))}
+                self.storage = self.screen.work("Assessing Proton storage", lambda _: storage_assessments(
+                    self.inventory, library=self.library, owners=owners))
             if view not in self.storage_rows:
                 def storage_rows(_):
                     rows = []
-                    for assessment in self.storage.assessments:
+                    for assessment in self.storage:
                         item = assessment.storage
                         if view == "Orphaned storage":
-                            if assessment.classification in ("ACTIVE", "SHARED"):
+                            if self.inventory.dependencies[item] or assessment.classification in ("ACTIVE", "SHARED"):
                                 continue
                         elif item.kind != ("prefix" if view == "Proton prefixes" else "shader"):
                             continue
@@ -715,6 +718,23 @@ class App:
             else:
                 cursor.move(key, rows, self.screen.page)
 
+    def prefix_owner(self, item):
+        if item.kind != "prefix" or item.appid in self.inventory.manifest_ids:
+            return None
+        owners = self.inventory.dependencies[item]
+        if len(owners) == 1:
+            return self.catalogue.by_key.get(("shortcut", *owners[0].shortcut.key))
+        return None
+
+    def review_storage(self, rows):
+        if len(rows) == 1:
+            owner = self.prefix_owner(rows[0].item.storage)
+            if owner:
+                return self.review_game(owner)
+        if any(self.prefix_owner(row.item.storage) for row in rows):
+            raise Refusal("Review each registered game separately.")
+        return self.review(Plan(self.inventory, [row.item for row in rows]), "Selected storage")
+
     def review_game(self, entry):
         if entry.kind == "steam":
             raise Refusal("Steam-managed installations are inspection only.")
@@ -724,24 +744,36 @@ class App:
         return self.review(plan, entry.title)
 
     def review(self, plan, title):
-        rows = [Row(a.storage.path, f"{a.storage.kind} · {a.classification} · {a.storage.path}", a)
+        rows = [Row(a.storage.path, f"{a.storage.kind} · {a.storage.appid} · "
+                    f"{cli.human(self.meter([a.storage.path])['allocated_bytes'])} · "
+                    f"{a.classification} · {a.storage.path}", a)
                 for a in plan.assessments]
         eligible = {row.key for row in rows if row.item.reviewable}
         cursor = Cursor(marks={row.key for row in rows if row.item.default})
         backup = not self.args.flag("no_backup")
         mode = "permanent" if self.args.flag("permanent") else "trash"
+        shortcut = plan.game.shortcut if plan.game else None
         if not eligible:
             lines = [reason for row in rows for reason in row.item.reasons]
-            self.screen.document("Removal protected", lines or ["No eligible components."], "Esc back")
-            return False
+            if not self.screen.document("Removal protected", lines or ["No eligible storage."],
+                                        "S review shortcut only  Esc back" if shortcut else "Esc back",
+                                        actions=("s", "S") if shortcut else ()):
+                return False
+            cursor.marks.add("shortcut")
+        footer = "Space mark  Enter details  B backup  T mode  X preview  Esc back"
+        if shortcut:
+            rows.insert(0, Row("shortcut", f"Steam shortcut · {shortcut.appid} · account {shortcut.account}"))
+            eligible.add("shortcut")
+            footer = "S shortcut  X preview  Space mark  B saves  T mode  Esc back"
         while True:
             self.screen.table("Review components", rows, cursor,
-                              f"{title} · {mode} · saves {'on' if backup else 'off'}",
-                              "Space mark  Enter details  B backup  T mode  X preview  Esc back")
+                              f"{title} · {mode} · saves {'on' if backup else 'off'}", footer)
             key = self.screen.key()
             if key in ("\x1b", "q", "Q"):
                 return False
-            if key in ("b", "B"):
+            if shortcut and key in ("s", "S"):
+                cursor.marks.symmetric_difference_update({"shortcut"})
+            elif key in ("b", "B"):
                 backup = not backup
             elif key in ("t", "T"):
                 mode = "permanent" if mode == "trash" else "trash"
@@ -749,13 +781,34 @@ class App:
                 cursor.marks.symmetric_difference_update({rows[cursor.index].key})
             elif key in ("\n", "\n", curses.KEY_ENTER):
                 a = rows[cursor.index].item
+                if rows[cursor.index].key == "shortcut":
+                    self.screen.message("Steam shortcut", f"{title} · account {shortcut.account} · {shortcut.appid}"
+                                        f"\n{shortcut.exe}\nExit Steam first. S toggles removal. "
+                                        "A copy of shortcuts.vdf is always saved.")
+                    continue
                 lines = []
                 cli.print_item(cli.item_data(self.inventory, a, meter=self.meter), emit=lines.append)
                 self.screen.document("Component evidence", lines, "Esc back")
             elif key in ("x", "X") and cursor.marks:
-                selected = [row.item.storage for row in rows if row.key in cursor.marks]
-                summary = self.screen.work("Reviewing exact paths and saves", lambda _: plan.review(selected, backup=backup))
+                selected = [a.storage for a in plan.assessments if a.storage.path in cursor.marks]
+                summary = self.screen.work("Reviewing exact paths and saves", lambda _: plan.review(
+                    selected, backup=backup, remove_shortcut="shortcut" in cursor.marks))
                 lines = [f"Mode: {mode}", title, ""]
+                if selected and mode == "trash":
+                    lines.append("Trash retains disk usage until you purge the trashed items.")
+                if plan.edit:
+                    lines.extend([f"Remove shortcut · account {shortcut.account} · AppID {shortcut.appid}",
+                                  shortcut.exe, str(plan.edit.path), "A private database backup is mandatory."])
+                    if not selected:
+                        lines.append("Shortcut only. All game files will remain.")
+                    for item in plan.game.links:
+                        if item not in selected:
+                            lines.append(f"Kept · {item.path}")
+                    if not any(item.kind == "prefix" and any(link["role"] == "installation"
+                               for link in plan.game.links[item]) for item in selected):
+                        lines.append("No installation prefix selected. External files are kept.")
+                elif shortcut:
+                    lines.append("Keep the Steam shortcut. S toggles it in component review.")
                 cli.print_review(summary, backup, emit=lines.append)
                 for prefix, data in summary["save_candidates"].items():
                     lines.extend((f"Save candidates for {prefix}", *data["files"]))
@@ -768,10 +821,13 @@ class App:
                                             actions=("x", "X") if allowed else ()):
                     continue
                 confirmed, acknowledged = [], []
+                confirmed_shortcut = None
                 for kind, path, token in confirmation_steps(plan, mode, backup, cli.safe):
                     if self.screen.edit("Confirm removal", f"Type exactly  {token}") != token:
                         return False
-                    if kind == "prefix":
+                    if kind == "shortcut":
+                        confirmed_shortcut = shortcut.key
+                    elif kind == "prefix":
                         confirmed.append(path)
                     elif kind == "data":
                         acknowledged.append(path)
@@ -781,7 +837,7 @@ class App:
                 self.screen.window.refresh()
                 result = execute(plan, selected, self.discover, self.state, mode=mode, backup=backup,
                                  backup_folder=self.backup_folder, confirmed_prefixes=confirmed,
-                                 acknowledged_user_data=acknowledged)
+                                 acknowledged_user_data=acknowledged, confirmed_shortcut=confirmed_shortcut)
                 if result["status"] == "interrupted":
                     raise cli.Cancelled(f"Removal interrupted · operation {result['id']}")
                 lines = [f"Operation {result['id']} · {result['status']}"]
@@ -798,7 +854,10 @@ class App:
                     lines.append(f"Available space change {cli.human(change['bytes'])} · {change['path']}")
                 if result.get("backup"):
                     lines.append(f"Verified backup  {result['backup']['id']}")
-                if plan.game and result["status"] == "complete":
+                if "shortcut" in result:
+                    lines += ["Shortcut " + result["shortcut"]["status"],
+                              "Shortcut database backup  " + result["shortcut"]["backup"]]
+                elif plan.game and result["status"] == "complete":
                     lines.append(GAMING_MODE)
                 self.screen.document("Removal result", lines, "Esc back")
                 self.load()
@@ -860,7 +919,7 @@ class App:
                 lines.extend(item.relative for item in found)
                 lines.extend(warnings)
             if self.screen.document("Storage details", lines, "X review  Esc back", actions=("x", "X")):
-                self.review(Plan(self.inventory, [row.item]), row.label)
+                self.review_storage([row])
 
     def removal(self, view, cursor, rows):
         selected = cursor.selected(rows)
@@ -875,7 +934,7 @@ class App:
                 raise Refusal("Select one backup to restore.")
             self.backup(selected[0], restore=True)
         elif view in ("Proton prefixes", "Shader caches", "Orphaned storage"):
-            self.review(Plan(self.inventory, [row.item for row in selected]), "Selected storage")
+            self.review_storage(selected)
         elif view == "Duplicate titles":
             raise Refusal("Expand the group to select an individual entry.")
 

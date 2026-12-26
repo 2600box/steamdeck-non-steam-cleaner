@@ -306,3 +306,38 @@ class TerminalTests(Fixture):
         self.step(session, b"\x1b", b"Save backups")
         os.write(session[1], b"q")
         self.assertEqual(session[0].wait(timeout=8), 0)
+
+    def test_mobile_prefix_review_removes_shortcut_and_data_after_confirmation(self):
+        from test_shortcut_edit import unreal_game
+        prefix, root = unreal_game(self)
+        session = self.terminal(rows=29, cols=63)
+        self.await_text(session, b"1 games")
+        self.step(session, b"l", b"Duplicate titles")
+        self.step(session, b"l", b"Proton prefixes")
+        self.step(session, b"x", b"Review components")
+        self.step(session, b"stx", b"Removal preview")
+        self.await_text(session, b"Remove shortcut")
+        self.step(session, b"x", b"REMOVE SHORTCUT")
+        self.step(session, f"REMOVE SHORTCUT {A}\r".encode(), b"PERMANENTLY DELETE")
+        self.assertTrue(prefix.exists())
+        self.step(session, f"PERMANENTLY DELETE {A}\r".encode(), b"Shortcut removed")
+        self.assertFalse(prefix.exists())
+        self.assertEqual(self.discovery().shortcuts, [])
+        self.step(session, b"\x1b", b"Proton prefixes")
+        os.write(session[1], b"q")
+        self.assertEqual(session[0].wait(timeout=8), 0)
+
+    def test_declined_shortcut_confirmation_keeps_database_and_storage(self):
+        prefix, _ = self.game()
+        db = self.root / "userdata/42/config/shortcuts.vdf"
+        before = db.read_bytes()
+        session = self.terminal()
+        self.await_text(session, b"1 games")
+        self.step(session, b"x", b"Review components")
+        self.step(session, b"sx", b"Removal preview")
+        self.step(session, b"x", b"REMOVE SHORTCUT")
+        self.step(session, b"REMOVE SHORTCUT 0\r", b"deckclean | Games")
+        self.assertTrue(prefix.exists())
+        self.assertEqual(before, db.read_bytes())
+        os.write(session[1], b"q")
+        self.assertEqual(session[0].wait(timeout=8), 0)

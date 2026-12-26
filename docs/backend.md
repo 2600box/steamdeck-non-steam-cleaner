@@ -10,6 +10,7 @@ separate legacy reporter.
 | `prefix` | Find nested installation evidence using a bounded filesystem walk and Wine registry records |
 | `inventory` | Build many-to-many links, classify ownership and measure allocated/logical storage |
 | `processes` | Correlate same-user Linux process paths, Proton variables and AppIDs |
+| `shortcut_edit` | Validate, back up and atomically replace one account’s offline shortcut database |
 | `removal` | Build and review plans, confirm assumptions against fresh discovery, execute exact targets |
 | `fs` | Walk directory descriptors without symlinks and validate inode and mount identities |
 | `saves` | Find save candidates, verify copies and plan exclusive restoration |
@@ -91,6 +92,16 @@ objects in `confirmed_prefixes`. Use the callback with the same discovery
 scope on every invocation. The backend returns a
 journal-shaped result. Callers must inspect both the operation status and
 each target's status.
+
+The curses game review can opt into `Plan.review(..., remove_shortcut=True)`.
+It requires a separate typed confirmation and passes the exact reviewed
+`game.shortcut.key` as `confirmed_shortcut` to `execute`. Only this mode accepts
+an empty storage selection. Steam must be closed. The executor checks the
+account, slot, AppID, file identity, digest and process state. It preserves
+surviving record payloads byte for byte and renumbers their numeric slots.
+The database backup and replacement are verified before storage removal.
+The final atomic replace follows successful storage work. A shortcut entry
+in the journal records the original path, backup and progress.
 
 The executor reacquires discovery under an exclusive lock, verifies the
 paths and owners, preflights mounts and Trash, and verifies any requested

@@ -267,6 +267,32 @@ def tracked_runtime_files(raw):
             yield rel
 
 
+def group_unreal_installation(signals, programs, registered):
+    """Match the bootstrap and platform builds only within one Unreal project."""
+    for bootstrap in registered:
+        root = bootstrap.parent
+        if bootstrap.suffix.casefold() != ".exe" or bootstrap.stem.casefold() in {"", ".", ".."}:
+            continue
+        if f"Application executable {bootstrap}" not in signals.get(root, ()):
+            continue
+        project = root / bootstrap.stem
+        builds = signals.get(project, ())
+        # Preserve independent uninstall records, manifests and unrelated binaries.
+        allowed = {f"application executable {project}/binaries/win64/{project.name}-{platform}-shipping.exe".casefold()
+                   for platform in ("Win64", "Deck")}
+        if not builds or not {line.casefold() for line in builds} <= allowed:
+            continue
+        signals[root].update(signals.pop(project))
+        programs.pop(project, None)
+        for folder in list(signals):
+            relative = path_parts(folder)[len(root.parts):]
+            if (root in folder.parents and len(relative) == 4 and
+                    relative[:3] == ("engine", "extras", "redist") and
+                    signals[folder] == {f"Application executable {folder}/UEPrereqSetup_x64.exe"}):
+                signals[root].update(signals.pop(folder))
+                programs.pop(folder, None)
+
+
 def prefix_profile(path, mounted, shortcut_exes=()):
     drive = path / "pfx/drive_c"
     signals = defaultdict(set)
@@ -279,7 +305,7 @@ def prefix_profile(path, mounted, shortcut_exes=()):
     user_files = []
     skipped_links = []
     tracked = set()
-    launcher = False
+    launchers = set()
     count = 0
 
     def note(stat_result):
@@ -295,7 +321,6 @@ def prefix_profile(path, mounted, shortcut_exes=()):
                 yield entry
 
     def visit(fd, base, expected_mount):
-        nonlocal launcher
         if len(base.parts) > MAX_DEPTH:
             raise Refusal(f"Installation inspection depth limit reached at {drive / base}.")
         key = path_parts(base)
@@ -307,6 +332,15 @@ def prefix_profile(path, mounted, shortcut_exes=()):
             rel = base / entry.name
             parts = path_parts(rel)
             try:
+                # A Proton stub may mirror the two library indexes. Walk both
+                # directories and protect any additional client content.
+                steam_child = len(parts) >= 3 and parts[0] in PROGRAM_FILES and parts[1] == "steam"
+                if steam_child and len(parts) > 3:
+                    if (len(parts) == 4 and parts[2] in {"config", "steamapps"}
+                            and parts[3] == "libraryfolders.vdf" and entry.is_file(follow_symlinks=False)):
+                        fingerprints.append((rel.as_posix(), note(entry.stat(follow_symlinks=False))))
+                        continue
+                    launchers.add(rel)
                 if entry.is_symlink():
                     if parts[0] == "users":
                         destination = Path(os.readlink(entry.name, dir_fd=fd))
@@ -318,9 +352,9 @@ def prefix_profile(path, mounted, shortcut_exes=()):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     if parts[0] != "users" and LAUNCHER.search(entry.name):
-                        launcher = True
-                    if len(rel.parts) >= 3 and parts[0] in PROGRAM_FILES and parts[1] == "steam":
-                        launcher = True
+                        launchers.add(rel)
+                    if steam_child and len(parts) == 3 and parts[2] not in {"config", "steamapps"}:
+                        launchers.add(rel)
                     child = os.open(entry.name, DIRECTORY, dir_fd=fd)
                     try:
                         if mount_id(child) != expected_mount:
@@ -339,8 +373,8 @@ def prefix_profile(path, mounted, shortcut_exes=()):
                 marker = MANIFEST.fullmatch(filename) or UNINSTALLER.fullmatch(filename)
                 if not marker and runtime_file(rel, tracked):
                     continue
-                if len(parts) == 3 and parts[0] in PROGRAM_FILES and parts[1] == "steam":
-                    launcher = True
+                if steam_child and len(parts) == 3:
+                    launchers.add(rel)
                 cached_tool = cache_installer(parts)
                 group = user_directory(rel)
                 st = None
@@ -363,7 +397,7 @@ def prefix_profile(path, mounted, shortcut_exes=()):
                 else:
                     continue
                 if LAUNCHER.search(filename) or any(LAUNCHER.search(part) for part in base.parts):
-                    launcher = True
+                    launchers.add(rel)
                 signals[root].add(f"{why} {rel}")
                 fingerprints.append((rel.as_posix(), note(st if st is not None else
                                                            entry.stat(follow_symlinks=False))))
@@ -467,6 +501,7 @@ def prefix_profile(path, mounted, shortcut_exes=()):
     except (OSError, Refusal) as exc:
         issues.append(f"Could not complete installation inspection at {drive}. {exc}")
 
+    registered = []
     for exe in shortcut_exes:
         if drive not in exe.parents:
             continue
@@ -474,8 +509,10 @@ def prefix_profile(path, mounted, shortcut_exes=()):
         if directories.get(path_parts(rel.parent)) != rel.parent:
             issues.append(f"Shortcut executable is outside inspected installation directories at {exe}.")
             continue
+        registered.append(rel)
         signals[anchor(rel.parent)].add(f"Registered shortcut executable {rel}")
 
+    group_unreal_installation(signals, programs, registered)
     for rel in sorted(ancillary):
         if not any(root in signals for root in rel.parents):
             ambiguous.add(f"Additional application files lack an identified installation at {drive / rel.parent}.")
@@ -504,7 +541,7 @@ def prefix_profile(path, mounted, shortcut_exes=()):
                           for root, evidence in sorted(signals.items()))
     if issues:
         ownership = "UNKNOWN"
-    elif launcher:
+    elif launchers:
         ownership = "SHARED_LAUNCHER"
     elif len(installations) > 1:
         ownership = "MULTIPLE_INSTALLATIONS"
@@ -514,6 +551,8 @@ def prefix_profile(path, mounted, shortcut_exes=()):
         ownership = "CONFIRMED_SINGLE_INSTALLATION"
     else:
         ownership = "RUNTIME_ONLY"
+    if launchers:
+        ambiguous.update(f"Launcher evidence at {drive / rel}" for rel in sorted(launchers)[:12])
     return PrefixProfile(ownership, installations, tuple(sorted(set(issues) | ambiguous)),
                          tuple(sorted(fingerprints)), empty,
                          tuple(sorted((item for item in user_files if is_user_data(item)),
