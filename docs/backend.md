@@ -10,7 +10,8 @@ separate legacy reporter.
 | `prefix` | Find nested installation evidence using a bounded filesystem walk and Wine registry records |
 | `inventory` | Build many-to-many links, classify ownership and measure allocated/logical storage |
 | `processes` | Correlate same-user Linux process paths, Proton variables and AppIDs |
-| `shortcut_edit` | Validate, back up and atomically replace one account’s offline shortcut database |
+| `shortcut_edit` | Bind one reviewed edit to the offline database or running Steam session |
+| `steam_live` | Verify a live shortcut, request removal and confirm disappearance via local CEF |
 | `removal` | Build and review plans, confirm assumptions against fresh discovery, execute exact targets |
 | `fs` | Walk directory descriptors without symlinks and validate inode and mount identities |
 | `saves` | Find save candidates, verify copies and plan exclusive restoration |
@@ -96,12 +97,21 @@ each target's status.
 The curses game review can opt into `Plan.review(..., remove_shortcut=True)`.
 It requires a separate typed confirmation and passes the exact reviewed
 `game.shortcut.key` as `confirmed_shortcut` to `execute`. Only this mode accepts
-an empty storage selection. Steam must be closed. The executor checks the
+an empty storage selection. Offline editing requires Steam to be closed. The executor checks the
 account, slot, AppID, file identity, digest and process state. It preserves
 surviving record payloads byte for byte and renumbers their numeric slots.
 The database backup and replacement are verified before storage removal.
 The final atomic replace follows successful storage work. A shortcut entry
-in the journal records the original path, backup and progress.
+in the journal records the original path, backup, method and progress.
+
+With `allow_live=True`, a running Steam client selects the live route. It
+requires a unique native Steam root and AppID and checks the active account,
+app type, name, executable, starting directory and launch options in the
+same shared context throughout the operation. Matching managed data must
+be selected at review and absent before calling `SteamClient.Apps.RemoveShortcut`.
+The original on-disk database is backed up and remains under Steam's control.
+An unsuccessful final check or lost response leaves the journal marked
+`unconfirmed`. There is no automatic retry or offline fallback.
 
 The executor reacquires discovery under an exclusive lock, verifies the
 paths and owners, preflights mounts and Trash, and verifies any requested

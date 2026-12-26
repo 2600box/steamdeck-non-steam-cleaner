@@ -341,3 +341,36 @@ class TerminalTests(Fixture):
         self.assertEqual(before, db.read_bytes())
         os.write(session[1], b"q")
         self.assertEqual(session[0].wait(timeout=8), 0)
+
+    def test_mobile_live_preview_and_verified_removal_with_stale_vdf(self):
+        from test_shortcut_edit import unreal_game
+        prefix, _ = unreal_game(self)
+        alias = self.base / ".local/share/Steam"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(self.root)
+        db = self.root / "userdata/42/config/shortcuts.vdf"
+        before = db.read_bytes()
+        command = self.cli_command()
+        # Isolate all client traffic from the test runner's Steam installation.
+        command[2] = """
+from unittest.mock import patch
+from deckcleanlib.shortcut_edit import SteamRunning
+patch("deckcleanlib.shortcut_edit.require_steam_closed", side_effect=SteamRunning()).start()
+patch("deckcleanlib.steam_live._target", return_value="/devtools/page/123").start()
+patch("deckcleanlib.steam_live._request", side_effect=lambda path, js:
+      "removed" if '"remove": true' in js else "verified").start()
+""" + command[2]
+        with patch.object(self, "cli_command", return_value=command):
+            session = self.terminal(rows=29, cols=63)
+        self.await_text(session, b"1 games")
+        self.step(session, b"x", b"Review components")
+        self.step(session, b"sx", b"Live Steam")
+        self.assertTrue(prefix.exists())
+        self.step(session, b"x", b"REMOVE SHORTCUT")
+        self.step(session, f"REMOVE SHORTCUT {A}\r".encode(), b"TRASH")
+        self.step(session, f"TRASH {A}\r".encode(), b"Removal verified")
+        self.assertFalse(prefix.exists())
+        self.assertEqual(before, db.read_bytes())
+        self.step(session, b"\x1b", b"No results")
+        os.write(session[1], b"q")
+        self.assertEqual(session[0].wait(timeout=8), 0)

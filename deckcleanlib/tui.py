@@ -45,7 +45,7 @@ R    Toggle microSD ROM exclusion
 D    Duplicate titles
 V    Toggle variant groups in Duplicate titles
 X    Review a game or the selected storage
-S    In component review, include the shortcut (exit Steam first)
+S    In component review, include the shortcut (live or offline)
 F5    Refresh inventory and clear marks
 Esc    Return or cancel
 Q    Quit
@@ -385,6 +385,9 @@ class App:
         self.backups = None
         self.storage_rows = {}
         self.groups = None
+        # Steam may defer persisting a confirmed removal. Hide the exact stale
+        # row during this session without excluding it from ownership checks.
+        self.removed_live = set()
         self.prefs_path = self.state.path / "browser.json"
         try:
             with directory(self.state.path):
@@ -432,7 +435,9 @@ class App:
                     progress(f"History unavailable · {exc}")
             meter = Meter(mounts())
             volumes = Volumes([*self.prefs["rom_roots"], *(self.args.flag("rom_root") or [])])
-            catalogue = Catalogue(inventory, meter, volumes, games=cli.game_matches(inventory, self.args),
+            visible = [game for game in cli.game_matches(inventory, self.args)
+                       if game.shortcut not in self.removed_live]
+            catalogue = Catalogue(inventory, meter, volumes, games=visible,
                                   manifests=[m for m in inventory.steam.manifests
                                              if self.library is None or m.library == self.library], progress=progress)
             return inventory, meter, catalogue
@@ -783,7 +788,8 @@ class App:
                 a = rows[cursor.index].item
                 if rows[cursor.index].key == "shortcut":
                     self.screen.message("Steam shortcut", f"{title} · account {shortcut.account} · {shortcut.appid}"
-                                        f"\n{shortcut.exe}\nExit Steam first. S toggles removal. "
+                                        f"\n{shortcut.exe}\nS toggles removal. With Steam open, deckclean verifies the "
+                                        "live shortcut before proceeding. "
                                         "A copy of shortcuts.vdf is always saved.")
                     continue
                 lines = []
@@ -792,15 +798,22 @@ class App:
             elif key in ("x", "X") and cursor.marks:
                 selected = [a.storage for a in plan.assessments if a.storage.path in cursor.marks]
                 summary = self.screen.work("Reviewing exact paths and saves", lambda _: plan.review(
-                    selected, backup=backup, remove_shortcut="shortcut" in cursor.marks))
+                    selected, backup=backup, remove_shortcut="shortcut" in cursor.marks,
+                    allow_live=not self.args.flag("no_api")))
                 lines = [f"Mode: {mode}", title, ""]
                 if selected and mode == "trash":
                     lines.append("Trash retains disk usage until you purge the trashed items.")
                 if plan.edit:
                     lines.extend([f"Remove shortcut · account {shortcut.account} · AppID {shortcut.appid}",
                                   shortcut.exe, str(plan.edit.path), "A private database backup is mandatory."])
+                    if plan.edit.live:
+                        lines.insert(1, "Live Steam · account and shortcut verified")
+                        lines.append("Steam may clear matching Proton and shader data. "
+                                     "Keep Steam open and leave the library unchanged.")
+                    else:
+                        lines.insert(1, "Offline Steam · edit backed-up shortcuts.vdf")
                     if not selected:
-                        lines.append("Shortcut only. All game files will remain.")
+                        lines.append("Shortcut only. No storage selected.")
                     for item in plan.game.links:
                         if item not in selected:
                             lines.append(f"Kept · {item.path}")
@@ -855,6 +868,11 @@ class App:
                 if result.get("backup"):
                     lines.append(f"Verified backup  {result['backup']['id']}")
                 if "shortcut" in result:
+                    if plan.edit.live and result["shortcut"]["status"] == "removed":
+                        self.removed_live.add(shortcut)
+                        lines.append("Removal verified in the running Steam library.")
+                    elif result["shortcut"]["status"] == "unconfirmed":
+                        lines.append("Check Steam before retrying. Storage work may already be complete.")
                     lines += ["Shortcut " + result["shortcut"]["status"],
                               "Shortcut database backup  " + result["shortcut"]["backup"]]
                 elif plan.game and result["status"] == "complete":

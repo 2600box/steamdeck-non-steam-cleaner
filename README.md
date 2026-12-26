@@ -1,8 +1,8 @@
 # deckclean
 
-Review Steam Deck storage over SSH in Gaming Mode. To uninstall a non-Steam game
-and its shortcut together, exit Steam first. deckclean links shortcuts to their Proton prefixes,
-shader caches and Steam grid artwork. It also finds reviewed cleanup candidates
+Review Steam Deck storage and remove a non-Steam game and its shortcut over SSH
+in Gaming Mode when Steam's local client interface is available. deckclean links
+shortcuts to their Proton prefixes, shader caches and Steam grid artwork. It also finds reviewed cleanup candidates
 left behind by Steam and non-Steam games.
 
 Requires Linux with `/proc` mounted and Python 3.10 or later. Installation runs
@@ -145,8 +145,9 @@ because snapshots, reflinks, compression and other processes affect free space.
 
 ### Uninstall a non-Steam game from the browser
 
-1. Close the game. Switch to Desktop Mode and exit Steam completely. Leave
-   Steam and shortcut managers closed until the operation finishes.
+1. Close the game and any shortcut managers. You can stay in Gaming Mode
+   if Steam exposes its local CEF interface. Otherwise switch to Desktop
+   Mode and exit Steam completely before opening the browser.
 2. Run `deckclean` over SSH, or press F5 to refresh an existing session.
    In Games, press `/` to find the game and press Enter to finish searching.
    Press `X` on the game. A single Proton prefix with one registered owner
@@ -161,18 +162,35 @@ because snapshots, reflinks, compression and other processes affect free space.
    installation prefix is selected if you want to free its space. Press
    `X` again, then type the requested confirmations. Esc cancels before execution.
 
-Removing only a shortcut leaves all files in place. When all storage is
-protected, press `S` on the explanation screen to review just the shortcut.
-Steam-managed games are inspection only. External games, ROMs, shared files,
-compatibility settings and unrelated account records are preserved.
+**Live Steam** in the preview means deckclean has checked the signed-in
+account, non-Steam AppID, title and launch details with the running client.
+Keep Steam open and leave the library unchanged. The client can clear Proton
+and shader data when a shortcut is removed. Live removal requires all matching
+prefixes, shader caches and account artwork to be eligible and selected.
+Shared or newly created matching storage blocks the call. Steam-managed games
+remain inspection only. External game folders and ROMs stay in place.
+
+This feature uses Steam's internal, version-dependent shortcut API. It only
+contacts the existing local `SharedJSContext` at `127.0.0.1:8080`. It never
+enables debugging or opens a listening port. Keep the debugging interface
+private. If verification fails, exit Steam fully and start a fresh review
+with F5. deckclean never retries a live removal automatically or switches to
+direct file editing mid-operation.
+
+**Offline Steam** means Steam is closed. To remove just a shortcut and keep
+its files, use this mode and unmark the storage components. If all storage
+is protected, press `S` on the explanation screen to review only the shortcut.
 
 Before changing game data, deckclean saves a verified copy of the account's
-entire binary shortcut database under
+on-disk binary shortcut database under
 `${XDG_STATE_HOME:-$HOME/.local/state}/deckclean/shortcut-backups`.
 The result and journal give its exact path. This backup is mandatory even
 if you turn off save backups. The shortcut is removed last. A partial failure
 can leave some game data removed and the shortcut still registered.
-Inspect the journal before retrying. Restoring a whole database backup
+An unconfirmed result means you should check Steam and the journal before
+retrying. Steam can delay writing changes to disk. A successful live removal
+is verified in the client and the stale entry is hidden during that session.
+Restoring a whole database backup
 replaces subsequent shortcut changes for that account. Keep Steam closed
 and preserve the current database before attempting recovery.
 
@@ -362,7 +380,7 @@ With `--json`, removal and restore return plans.
 Without a terminal, the default command lists shortcuts. Unattended removal
 and restoration are refused. Use `--verbose` for progress or `--debug` for
 unexpected error details on stderr. Plain output respects `NO_COLOR`.
-`--no-colour` and `--no-api` are accepted explicit defaults.
+`--no-colour` disables colour. `--no-api` disables live Steam shortcut editing.
 
 Exit statuses are **0** for success, **1** for a failed or partial operation
 or incomplete discovery, **2** for invalid arguments, **3** for cancellation
@@ -399,7 +417,7 @@ only. Older bulk deletion flags are refused before scanning. Use `--api` or
   scan limits require investigation. Proton and Wine builds can lay out
   runtime files differently. Script contents and dynamic dependencies are
   outside static shortcut inspection.
-- Steam can remain in Gaming Mode for inspection and data-only removal. Close
+- Steam can remain in Gaming Mode for inspection and eligible removal. Close
   the selected game or launcher and avoid starting or installing games during
   removal. Unreadable process state can block cleanup.
 - Save detection is heuristic and local. Some games use unconventional paths

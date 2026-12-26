@@ -31,7 +31,7 @@ def options(parser):
     for flag, description in (
         ("json", "Write one versioned JSON object."),
         ("no-colour", "Use plain terminal output (the default)."),
-        ("no-api", "Operate offline (the default)."),
+        ("no-api", "Disable live Steam shortcut editing via localhost."),
         ("verbose", "Show discovery progress on stderr."),
         ("debug", "Show tracebacks on stderr."),
         ("dry-run", "Display a plan without modifying storage or state."),

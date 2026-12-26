@@ -1,5 +1,5 @@
 # deckcleanlib/shortcut_edit.py
-"""Offline, single-record edits of Steam's binary shortcut database."""
+"""Review one shortcut and bind execution to the same Steam session or offline file."""
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
@@ -10,6 +10,11 @@ import stat
 from . import vdf
 from .fs import READ_FILE, Refusal, directory, inode, mount_id, private_path
 from .steam import appid
+from .steam_live import LiveShortcut
+
+
+class SteamRunning(Refusal):
+    """Distinguish a known Steam process from an unreadable process table."""
 
 
 def require_steam_closed(proc=Path("/proc")):
@@ -24,8 +29,7 @@ def require_steam_closed(proc=Path("/proc")):
             command = (entry / "cmdline").read_bytes().split(b"\0", 1)[0]
             names = {comm.casefold(), os.path.basename(os.fsdecode(command)).casefold()}
             if names & {"steam", "steam.sh", "steamwebhelper", "steam.exe"}:
-                raise Refusal("Exit Steam completely in Desktop Mode before removing a shortcut. "
-                              "Keep Steam closed, refresh with F5 and review again.")
+                raise SteamRunning("Exit Steam completely or refresh with F5 for a new review.")
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError as exc:
@@ -96,16 +100,36 @@ def write_verified(parent, name, payload):
             raise
 
 
+def require_live_scope(inventory, shortcut, remaining):
+    """Steam may erase matching local data implicitly when removing a shortcut."""
+    if inventory.shortcuts_by_id[shortcut.appid] != 1:
+        raise Refusal("Multiple shortcuts use this AppID. Exit Steam for an account-specific offline edit.")
+    if (len(inventory.steam.roots) != 1 or
+            shortcut.root not in {(Path.home() / ".local/share/Steam").resolve(),
+                                  (Path.home() / ".steam/steam").resolve()}):
+        raise Refusal("Live editing requires one verified native Steam installation.")
+    # Compare identities as well as paths. A newly created prefix must never
+    # be removed by Steam after deckclean has moved the original to Trash.
+    pending = set(remaining)
+    for item in inventory.by_id[shortcut.appid]:
+        if item.kind == "artwork" and item.account != shortcut.account:
+            continue
+        if item not in pending:
+            raise Refusal(f"Steam could delete retained or newly created {item.kind} data at {item.path}. "
+                          "Select all eligible matching data or exit Steam for an offline edit.")
+
+
 @dataclass(frozen=True)
 class ShortcutEdit:
     path: Path
     parent_id: tuple
     evidence: tuple
     original: bytes = field(repr=False)
-    updated: bytes = field(repr=False)
+    updated: bytes | None = field(repr=False)
+    live: LiveShortcut | None = None
 
     @classmethod
-    def review(cls, inventory, game):
+    def review(cls, inventory, game, selected, *, allow_live):
         steam = inventory.steam
         shortcut = game.shortcut
         if not steam.complete or shortcut not in steam.shortcuts or shortcut.appid in inventory.manifest_ids:
@@ -114,13 +138,24 @@ class ShortcutEdit:
         evidence = steam.evidence.get(path)
         if not evidence:
             raise Refusal("Missing shortcut database evidence.")
-        require_steam_closed()
+        live = None
+        try:
+            require_steam_closed()
+        except SteamRunning:
+            if not allow_live:
+                raise
+            require_live_scope(inventory, shortcut, selected)
+            live = LiveShortcut.review(shortcut)
         with directory(path.parent) as parent:
             raw = read_database(parent, path.name, evidence)
-            return cls(path, inode(os.fstat(parent)), evidence, raw, without_shortcut(raw, shortcut))
+            updated = None if live else without_shortcut(raw, shortcut)
+            return cls(path, inode(os.fstat(parent)), evidence, raw, updated, live)
 
     def check(self):
-        require_steam_closed()
+        if self.live:
+            self.live.check()
+        else:
+            require_steam_closed()
         with directory(self.path.parent) as parent:
             if inode(os.fstat(parent)) != self.parent_id:
                 raise Refusal("Steam configuration directory changed.")
@@ -137,6 +172,12 @@ class ShortcutEdit:
 
     @contextmanager
     def stage(self, identifier):
+        if self.live:
+            # Steam owns the active database. Never fall back to a file edit.
+            def remove_live():
+                self.live.check(remove=True)
+            yield remove_live
+            return
         # Reserve and verify the replacement before any game files are moved.
         with directory(self.path.parent) as parent:
             if inode(os.fstat(parent)) != self.parent_id:

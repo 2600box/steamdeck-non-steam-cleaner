@@ -13,7 +13,7 @@ from .fs import (DIRECTORY, Refusal, assert_entry, directory, erase_tree,
                  inode, mount_id, mounts, no_mounts, private_path, verify_tree)
 from .inventory import Assessment, Inventory, inside, measure
 from .processes import running, snapshot, storage_processes
-from .shortcut_edit import ShortcutEdit
+from .shortcut_edit import ShortcutEdit, require_live_scope
 from .state import timestamp, xdg
 from .steam import directory_id, identity
 
@@ -41,7 +41,7 @@ class Plan:
     def token(self):
         return str(self.game.shortcut.appid) if self.game else "ORPHANS"
 
-    def review(self, selected, *, backup=True, remove_shortcut=False):
+    def review(self, selected, *, backup=True, remove_shortcut=False, allow_live=False):
         self.edit = None
         self.parents.clear()
         if remove_shortcut and self.game is None:
@@ -51,7 +51,8 @@ class Plan:
         allowed = {item.storage for item in self.assessments if item.reviewable}
         if not set(selected) <= allowed:
             raise Refusal("Only eligible entries from this plan can be removed.")
-        edit = ShortcutEdit.review(self.inventory, self.game) if remove_shortcut else None
+        edit = (ShortcutEdit.review(self.inventory, self.game, selected, allow_live=allow_live)
+                if remove_shortcut else None)
         mounted = mounts()
         self.reviewed.clear()
         self.prefix_profiles.clear()
@@ -219,6 +220,8 @@ def refresh(plan, selected, discover_again):
             raise Refusal(f"Installation evidence changed after review: {storage.path}. Review a new plan.")
     check_processes(plan, selected)
     if plan.edit:
+        if plan.edit.live:
+            require_live_scope(fresh, game.shortcut, selected)
         plan.edit.check()
     return fresh
 
@@ -406,6 +409,7 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
                 backup_path = plan.edit.prepare(state, identifier)
                 data["shortcut"] = {"path": str(plan.edit.path), "account": plan.game.shortcut.account,
                                     "appid": plan.game.shortcut.appid, "slot": plan.game.shortcut.slot,
+                                    "method": "live" if plan.edit.live else "offline",
                                     "backup": str(backup_path), "status": "pending"}
                 state.journal(identifier, data)
                 commit_shortcut = staging.enter_context(plan.edit.stage(identifier))
@@ -434,7 +438,11 @@ def execute(plan, selected, discover_again, state, *, mode="trash", backup=True,
                 refresh(plan, [], discover_again)
                 data["shortcut"]["status"] = "committing"
                 state.journal(identifier, data)
-                commit_shortcut()
+                try:
+                    commit_shortcut()
+                except (Refusal, OSError, KeyboardInterrupt):
+                    data["shortcut"]["status"] = "unconfirmed"
+                    raise
                 data["shortcut"]["status"] = "removed"
             data["status"] = "complete"
             data["estimated_reclaimable_bytes"] = estimate["estimated_reclaimable_bytes"]
