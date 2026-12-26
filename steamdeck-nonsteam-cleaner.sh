@@ -12,9 +12,7 @@
 #        so their Proton prefixes are never mistaken for orphans.
 #        Resolves game names via local ACF files, shortcuts.vdf (binary), pfx directory
 #        inspection, and the Steam Store API.
-#        Report-only by default — nothing is ever deleted unless you explicitly pass
-#        --delete-safe, or trigger it from the GUI ("Delete Selected") or the terminal
-#        navigator ('d <num>'). Deletions go to the desktop Trash when possible.
+#        Read-only storage reporting. Use deckclean for reviewed removal.
 # REQUIREMENTS: python3 (for shortcuts.vdf parsing), curl (optional, for API lookups)
 # EXITS:
 #   0: Completed successfully.
@@ -35,7 +33,8 @@ APP_NAME="Steamdeck NonSteam Cleaner"
 STEAM_PATH="$HOME/.steam/steam"
 
 # Unique temp dir per run (cleaned on exit)
-TMPDIR_SGF="/tmp/steamdeckNonSteamCleaner_$$"
+umask 077
+TMPDIR_SGF=$(mktemp -d -- "${TMPDIR:-/tmp}/deckclean-legacy.XXXXXXXXXX") || exit 1
 NAMEMAP="$TMPDIR_SGF/namemap.tsv"           # AppID<TAB>Name pairs
 SHORTCUTS_META="$TMPDIR_SGF/shortcuts_meta.tsv"  # AppID<TAB>Name<TAB>Exe<TAB>StartDir
 PYHELPER="$TMPDIR_SGF/parse_shortcuts.py"   # Python binary VDF parser
@@ -69,39 +68,7 @@ CACHE_DIR="$HOME/.cache/steamghostsfinder"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPORT_DIR="$SCRIPT_DIR/reports"
 
-# Create reports directory if it doesn't exist
-mkdir -p "$REPORT_DIR"
-
-# Cleanup old reports - keep only last 10 reports
-function fCleanupOldReports() {
-    # Ensure directory exists first
-    mkdir -p "$REPORT_DIR"
-    
-    local -a report_files
-    while IFS= read -r; do
-        [ -n "$REPLY" ] && report_files+=("$REPLY")
-    done < <(ls -t "$REPORT_DIR"/nonsteam_cleaner_*.txt "$REPORT_DIR"/steam_ghosts_*.txt 2>/dev/null)
-    
-    # Debug output
-    [ -n "$DEBUG" ] && echo "[log] Found ${#report_files[@]} report files, keeping last 10"
-    
-    # Keep only the 10 most recent reports
-    local count=0
-    for file in "${report_files[@]}"; do
-        ((count++))
-        if [ "$count" -gt 10 ]; then
-            [ -n "$DEBUG" ] && echo "[log] Removing old report: $file"
-            rm -f "$file" 2>/dev/null
-            # Also remove corresponding HTML report
-            local html_file="${file%.txt}_analysis.html"
-            rm -f "$html_file" 2>/dev/null
-            rm -f "${file%.txt}.html" 2>/dev/null
-        fi
-    done
-}
-
-
-REPORT_DATE=$(date +%Y%m%d_%H%M%S)
+REPORT_DATE="$(date +%Y%m%d_%H%M%S)_${TMPDIR_SGF##*.}"
 REPORT_FILE="$REPORT_DIR/nonsteam_cleaner_${REPORT_DATE}.txt"
 
 # Result parallel arrays (one entry per remnant found)
@@ -119,14 +86,12 @@ HTML_REPORT_FILE=""
 HTML_REPORT_DATE=""
 
 # Runtime flags
-FLAG_NO_API=0
+FLAG_NO_API=1
 FLAG_OFFLINE=0
-FLAG_DEEP_SCAN=1
+FLAG_DEEP_SCAN=0
 SCAN_MAX_DEPTH=6
 SAFETY_FILTER="all"
 FLAG_TERMINAL_NAV=0
-FLAG_DELETE_SAFE=0
-FLAG_ASSUME_YES=0
 PYTHON_AVAILABLE=0
 ZENITY_AVAILABLE=0
 BROWSER_AVAILABLE=0
@@ -362,7 +327,7 @@ function fLanguage() {
     lLIB_HEADER="LIBRARY"
     lSUMMARY_HINT="(from prefix)"
     lOPEN_DIR="Open Directory"
-    lGUI_HINT="Tick the checkbox on any row (tap it directly), then press <b>Continue</b> to open or delete it.\nRows are grouped per game under a ▶ header, biggest game first — tick every row in a group to clear that game's entire footprint."
+    lGUI_HINT="Tick the checkbox on any row (tap it directly), then press <b>Continue</b> to open it. Use deckclean over SSH to review removal."
     lOPEN_HTML="Open HTML Report"
     lHTML_REPORT="HTML Analysis Report"
     lBROWSER_SELECT="Select Browser"
@@ -375,9 +340,6 @@ function fLanguage() {
     lBACK="◂ Back"
     lACTION_PROMPT="What do you want to do with them?"
     lOPEN_FAILED="Could not open the file manager for:"
-    lDELETE_SELECTED="Delete Selected"
-    lDELETE_CONFIRM_TITLE="Confirm Deletion"
-    lDELETE_DONE_TITLE="Deletion Complete"
     lNONSTEAM_FOUND="Identified non-Steam games:"
     lANALYSIS="📊 Analysis"
     lANALYSIS_TITLE="Space analysis"
@@ -541,9 +503,6 @@ function fDetectBrowser() {
 
 # Dependency check; validate/select Steam path
 function fCheckDependencies() {
-
-    rm -rf "$TMPDIR_SGF" 2>/dev/null
-    mkdir -p "$TMPDIR_SGF"
 
     # zenity — optional; degrades to terminal-only
     if zenity --help >/dev/null 2>&1; then
@@ -869,7 +828,7 @@ Input: a TSV file, one line per remnant:
     group_key<TAB>group_label<TAB>type_label<TAB>safety_label<TAB>size_kb<TAB>size_human<TAB>library<TAB>path
 
 Output: written to the path given as argv[2] when the window closes:
-    line 1: ACTION (OPEN, DELETE, ANALYSIS, HTML, or CANCEL)
+    line 1: ACTION (OPEN, ANALYSIS, HTML, or CANCEL)
     following lines: one selected path per line
 """
 import sys
@@ -997,10 +956,6 @@ class App:
         html_btn = Gtk.Button(label="🌐 Open HTML Report")
         html_btn.connect("clicked", lambda w: self.finish("HTML"))
         btn_box.pack_start(html_btn, False, False, 0)
-
-        del_btn = Gtk.Button(label="🗑 Delete Selected")
-        del_btn.connect("clicked", lambda w: self.finish("DELETE"))
-        btn_box.pack_end(del_btn, False, False, 0)
 
         self.populate()
         self.win.show_all()
@@ -1213,7 +1168,7 @@ class App:
 
     def on_cancel(self, *_):
         # win.destroy() from finish() also fires this "destroy" signal handler,
-        # so without the flag a completed OPEN/DELETE action would immediately
+        # so without the flag a completed OPEN action would immediately
         # get overwritten back to CANCEL by this same handler.
         if getattr(self, "done", False):
             return
@@ -1968,8 +1923,7 @@ function fAddResult() {
     local norm_path="${path%/}"
     # Path de-duplication key. corrupt_chunk is the one type whose entries legitimately
     # SHARE a path: every AppID's broken chunks sit together in one corrupt/ folder, and
-    # the entry's real identity is the AppID (fDeleteResultEntry removes only that
-    # AppID's own *_corrupt.chunk files). Keying those purely on the path made every
+    # each entry represents a different AppID. Keying those purely on the path made every
     # AppID after the first collapse into the first one and vanish from the report.
     local dedupe_key="$norm_path"
     [ "$rtype" = "corrupt_chunk" ] && dedupe_key="$norm_path#$appid"
@@ -1991,160 +1945,8 @@ function fAddResult() {
 }
 
 #########################################
-##      DELETION ENGINE
-##
-## Off by default — nothing below runs unless the user explicitly triggers it via
-## --delete-safe, the GUI's "Delete Selected" button, or the terminal navigator's
-## 'd' command. Every deletion path funnels through fIsPathSafeToDelete() first.
+##      TERMINAL NAVIGATOR
 #########################################
-
-# Roots under which deletion is permitted — built once, after libraries/scan roots
-# are final. A target must be strictly NESTED under one of these (never equal to
-# the root itself), so a whole steamapps tree, Steam install, or $HOME can never be
-# the thing that gets removed — only something found underneath it.
-declare -a SAFE_DELETE_ROOTS
-
-function fBuildSafeDeleteRoots() {
-    SAFE_DELETE_ROOTS=()
-    local lib real
-    for lib in "${LIBRARIES[@]}"; do
-        [ -d "$lib/steamapps" ] || continue
-        real=$(readlink -f "$lib/steamapps" 2>/dev/null)
-        [ -n "$real" ] && SAFE_DELETE_ROOTS+=("$real")
-    done
-    if [ -d "$STEAM_PATH" ]; then
-        real=$(readlink -f "$STEAM_PATH" 2>/dev/null)
-        [ -n "$real" ] && SAFE_DELETE_ROOTS+=("$real")
-    fi
-    if [ -d "$HOME/.cache" ]; then
-        real=$(readlink -f "$HOME/.cache" 2>/dev/null)
-        [ -n "$real" ] && SAFE_DELETE_ROOTS+=("$real")
-    fi
-    local root
-    for root in "${SCAN_ROOTS[@]}"; do
-        real=$(readlink -f "$root" 2>/dev/null)
-        [ -n "$real" ] && SAFE_DELETE_ROOTS+=("$real")
-    done
-    [ -n "$DEBUG" ] && echo "[log] Safe-delete roots: ${#SAFE_DELETE_ROOTS[@]}"
-}
-
-# 0 (safe) or 1 (refused). Resolves symlinks/.. before comparing so a crafted or
-# relative path can't escape the recognized roots.
-function fIsPathSafeToDelete() {
-    local target="$1"
-    [ -n "$target" ] || return 1
-    [ -e "$target" ] || return 1
-    local real
-    real=$(readlink -f "$target" 2>/dev/null)
-    [ -n "$real" ] && [ "$real" != "/" ] || return 1
-    [ "$real" = "$(readlink -f "$HOME" 2>/dev/null)" ] && return 1
-
-    local root
-    for root in "${SAFE_DELETE_ROOTS[@]}"; do
-        [ -n "$root" ] || continue
-        [ "$real" = "$root" ] && return 1          # never the root itself
-        [[ "$real" == "$root"/* ]] && return 0     # must be strictly nested under it
-    done
-    return 1
-}
-
-# Send to the desktop Trash when possible (reversible — restorable by the user);
-# falls back to a permanent rm -rf only if `gio` is unavailable. The safety check
-# always runs first regardless of which removal method is used.
-function fTrashOrRemove() {
-    local target="$1"
-    fIsPathSafeToDelete "$target" || return 1
-
-    if command -v gio >/dev/null 2>&1; then
-        gio trash -- "$target" 2>/dev/null && return 0
-    fi
-    rm -rf -- "$target" 2>/dev/null
-}
-
-# Delete one scanned entry by its RES_* array index. corrupt_chunk is special-cased:
-# RES_PATH for that type is the *shared* corrupt/ folder for the whole library (all
-# AppIDs' broken chunks live flatly in one directory), so deleting RES_PATH itself
-# would remove other AppIDs' chunks too — only that entry's own
-# "<appid>_*_corrupt.chunk" files are removed instead.
-function fDeleteResultEntry() {
-    local idx="$1"
-    [ "${RES_REMOVED[$idx]}" = "1" ] && return 0
-
-    local target="${RES_PATH[$idx]}"
-    local rtype="${RES_TYPE[$idx]}"
-    local appid="${RES_APPID[$idx]}"
-    local freed=0
-    local any_ok=1
-
-    if [ "$rtype" = "corrupt_chunk" ]; then
-        local f fkb
-        shopt -s nullglob
-        for f in "${target}${appid}"_*_corrupt.chunk; do
-            fIsPathSafeToDelete "$f" || continue
-            fkb=$(du -s "$f" 2>/dev/null | cut -f1); fkb=${fkb:-0}
-            if fTrashOrRemove "$f"; then
-                freed=$((freed + fkb))
-                any_ok=0
-            fi
-        done
-        shopt -u nullglob
-    else
-        if fTrashOrRemove "$target"; then
-            freed="${RES_BYTES[$idx]}"
-            any_ok=0
-        fi
-    fi
-
-    if [ "$any_ok" -eq 0 ]; then
-        RES_REMOVED[$idx]=1
-        FREED_BYTES=$((FREED_BYTES + freed))
-        return 0
-    fi
-    return 1
-}
-
-# Non-interactive cleanup for --delete-safe: only ever touches entries whose type
-# carries TYPE_SAFETY="safe" (rebuildable caches, shader caches, corrupt chunks,
-# etc.) — "caution", "verify", and "info" entries are never auto-deleted this way,
-# no matter what. Requires a typed confirmation unless --yes was also passed.
-function fRunDeleteSafe() {
-    local -a _idxs=()
-    local i kb=0
-    for (( i=0; i<TOTAL_REMNANTS; i++ )); do
-        [ "${TYPE_SAFETY[${RES_TYPE[$i]}]:-}" = "safe" ] || continue
-        _idxs+=("$i")
-        kb=$((kb + RES_BYTES[i]))
-    done
-
-    if [ "${#_idxs[@]}" -eq 0 ]; then
-        echo -e "${C_DIM}[--delete-safe] Nothing in the 'safe' category to delete.${C_RESET}"
-        return
-    fi
-
-    echo
-    echo -e "${C_BOLD}${C_YELLOW}[--delete-safe] ${#_idxs[@]} safe item(s), $(fHumanSize "$kb") total${C_RESET}"
-    if [ "$FLAG_ASSUME_YES" -ne 1 ]; then
-        printf 'Type DELETE to remove them (sent to Trash where possible), anything else to cancel: '
-        local confirm
-        read -r confirm
-        if [ "$confirm" != "DELETE" ]; then
-            echo "Cancelled — nothing deleted."
-            return
-        fi
-    fi
-
-    local ok=0 fail=0
-    for i in "${_idxs[@]}"; do
-        if fDeleteResultEntry "$i"; then
-            ok=$((ok + 1))
-        else
-            fail=$((fail + 1))
-            echo -e "${C_RED}  ✗ Failed: ${RES_PATH[$i]}${C_RESET}"
-        fi
-    done
-    echo -e "${C_GREEN}Deleted $ok item(s), freed $(fHumanSize "$FREED_BYTES").${C_RESET} $([ "$fail" -gt 0 ] && echo "${C_RED}$fail failed.${C_RESET}")"
-}
-
 # Terminal navigator: open any scanned location by index
 function fShowTerminalNavigator() {
     [ "$TOTAL_REMNANTS" -eq 0 ] && return
@@ -2152,7 +1954,7 @@ function fShowTerminalNavigator() {
 
     echo
     echo "[Terminal Navigator]"
-    echo "Type a row number to open its location, 'd <num>' to delete it, 'l' to list, 'q' to quit."
+    echo "Type a row number to open its location, 'l' to list, 'q' to quit."
 
     local show_list=1
     while true; do
@@ -2191,33 +1993,6 @@ function fShowTerminalNavigator() {
                 continue
                 ;;
         esac
-
-        if [[ "$choice" =~ ^[Dd][[:space:]]+([0-9]+)$ ]]; then
-            local didx=$((${BASH_REMATCH[1]}-1))
-            if [ "$didx" -lt 0 ] || [ "$didx" -ge "$TOTAL_REMNANTS" ]; then
-                echo "Invalid index. Choose 1..$TOTAL_REMNANTS"
-                continue
-            fi
-            if [ "${RES_REMOVED[$didx]}" = "1" ]; then
-                echo "Already deleted."
-                continue
-            fi
-            echo "  ${RES_NAME[$didx]}  (${RES_SIZE[$didx]})"
-            echo "  ${RES_PATH[$didx]}"
-            printf "Delete this? Sent to Trash where possible. [y/N] "
-            local confirm
-            read -r confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                if fDeleteResultEntry "$didx"; then
-                    echo "Deleted. Freed so far this session: $(fHumanSize "$FREED_BYTES")"
-                else
-                    echo "Delete failed or refused by the safety check."
-                fi
-            else
-                echo "Cancelled."
-            fi
-            continue
-        fi
 
         if [[ "$choice" =~ ^[0-9]+$ ]]; then
             if [ "$choice" -ge 1 ] && [ "$choice" -le "$TOTAL_REMNANTS" ]; then
@@ -3328,47 +3103,6 @@ function fShowGUI_GTK() {
             continue
         fi
 
-        if [ "$action" = "DELETE" ]; then
-            local sel_kb=0
-            for i in "${sel_idxs[@]}"; do sel_kb=$((sel_kb + RES_BYTES[i])); done
-
-            local preview="" shown=0
-            for i in "${sel_idxs[@]}"; do
-                if [ "$shown" -lt 8 ]; then
-                    preview+="   • $(fPangoEscape "${RES_NAME[$i]}")  <i>(${RES_SIZE[$i]})</i>\n"
-                    shown=$((shown + 1))
-                fi
-            done
-            [ "${#sel_idxs[@]}" -gt 8 ] && preview+="   • …and $(( ${#sel_idxs[@]} - 8 )) more\n"
-
-            # Deletion requires an explicit positive confirmation. Default to refused
-            # (proceed=1) rather than allowed, so that if zenity is ever unavailable
-            # here (GTK list present but zenity missing — unlikely on SteamOS since
-            # both ship together, but not guaranteed) the DELETE action is silently
-            # dropped instead of running with no confirmation step at all.
-            local proceed=1
-            if [ "$ZENITY_AVAILABLE" -eq 1 ]; then
-                local confirm_text
-                confirm_text="Delete <b>${#sel_idxs[@]}</b> item(s) and free <b>$(fHumanSize "$sel_kb")</b>?\n\n${preview}\n"
-                confirm_text+="They are moved to the Trash where possible, so this can be undone."
-                zenity --modal --question --title="$lDELETE_CONFIRM_TITLE" --text="$confirm_text" \
-                    --ok-label="$lDELETE_SELECTED" --cancel-label="$lBACK" --width=470 2>/dev/null
-                proceed=$?
-            else
-                echo "[WARN] zenity unavailable — cannot confirm deletion, skipping." >&2
-            fi
-            if [ "$proceed" -eq 0 ]; then
-                local ok=0 fail=0
-                for i in "${sel_idxs[@]}"; do
-                    if fDeleteResultEntry "$i"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
-                done
-                if [ "$ZENITY_AVAILABLE" -eq 1 ]; then
-                    local done_text="✅ Deleted <b>$ok</b> item(s).\n$lFREED_LABEL <b>$(fHumanSize "$FREED_BYTES")</b>"
-                    [ "$fail" -gt 0 ] && done_text+="\n\n⚠️ $fail item(s) could not be removed."
-                    zenity --modal --info --title="$lDELETE_DONE_TITLE" --text="$done_text" --width=400 2>/dev/null
-                fi
-            fi
-        fi
     done
 }
 
@@ -3660,29 +3394,15 @@ function fShowGUI_Zenity() {
         local action_text
         action_text="<b>${#sel_idxs[@]} item(s) ticked</b>  •  $(fHumanSize "$sel_kb") total\n\n${preview}\n$lACTION_PROMPT"
 
-        local q_out q_ans
-        q_out=$(zenity --modal --question --title="$lTITLE" --text="$action_text" \
+        local q_ans
+        zenity --modal --question --title="$lTITLE" --text="$action_text" \
             --ok-label="$lOPEN_FOLDERS" --cancel-label="$lBACK" \
-            --extra-button="$lDELETE_SELECTED" --width=460 2>/dev/null)
+            --width=460 2>/dev/null
         q_ans=$?
 
-        [ -n "$DEBUG" ] && echo "[log] action exit=$q_ans stdout=[$q_out]"
+        [ -n "$DEBUG" ] && echo "[log] action exit=$q_ans"
 
-        if [ "$q_out" = "$lDELETE_SELECTED" ]; then
-            local confirm_text
-            confirm_text="Delete <b>${#sel_idxs[@]}</b> item(s) and free <b>$(fHumanSize "$sel_kb")</b>?\n\n${preview}\n"
-            confirm_text+="They are moved to the Trash where possible, so this can be undone."
-            if zenity --modal --question --title="$lDELETE_CONFIRM_TITLE" --text="$confirm_text" \
-                    --ok-label="$lDELETE_SELECTED" --cancel-label="$lBACK" --width=470 2>/dev/null; then
-                local ok=0 fail=0
-                for i in "${sel_idxs[@]}"; do
-                    if fDeleteResultEntry "$i"; then ok=$((ok+1)); else fail=$((fail+1)); fi
-                done
-                local done_text="✅ Deleted <b>$ok</b> item(s).\n$lFREED_LABEL <b>$(fHumanSize "$FREED_BYTES")</b>"
-                [ "$fail" -gt 0 ] && done_text+="\n\n⚠️ $fail item(s) could not be removed."
-                zenity --modal --info --title="$lDELETE_DONE_TITLE" --text="$done_text" --width=400 2>/dev/null
-            fi
-        elif [ "$q_ans" -eq 0 ]; then
+        if [ "$q_ans" -eq 0 ]; then
             local failed_paths=""
             for i in "${sel_idxs[@]}"; do
                 fOpenPath "${RES_PATH[$i]}" || failed_paths+="\n$(fPangoEscape "${RES_PATH[$i]}")"
@@ -3825,7 +3545,7 @@ TYPE_INFO = {
 }
 
 RISK_LABEL = {
-    'safe':    'No risk — delete freely',
+    'safe':    'Legacy heuristic — review in deckclean',
     'caution': 'Check for save data before deleting',
     'verify':  'Verify contents before deleting',
     'info':    'Active — not an orphan, shown for visibility only',
@@ -3891,10 +3611,10 @@ def generate_html(rows, scan_date, version):
         '%%DRIVES%%':     json.dumps(drives,      ensure_ascii=False),
         '%%DATA%%':       json.dumps(rows,        ensure_ascii=False),
     }
-    html = TEMPLATE
-    for k, v in replacements.items():
-        html = html.replace(k, v)
-    return html
+    import re
+    return re.sub(r'%%[A-Z_]+%%',
+                  lambda match: replacements[match[0]].replace('<', r'\u003c'),
+                  TEMPLATE)
 
 # ─── HTML TEMPLATE ────────────────────────────────────────────────────────────
 # Uses %%PLACEHOLDER%% markers so JS/CSS braces need no escaping.
@@ -4093,6 +3813,10 @@ const DATA      = %%DATA%%;
 
 // ── TOOLTIP ─────────────────────────────────────────────────────────────────
 const tt = document.getElementById('tt');
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'})[c]);
+}
 function showTT(e, html) { tt.innerHTML = html; tt.style.display = 'block'; mvTT(e); }
 function mvTT(e) {
   let x = e.clientX + 14, y = e.clientY - 12;
@@ -4106,18 +3830,18 @@ document.addEventListener('mousemove', e => { if (tt.style.display !== 'none') m
 function typeTT(e, t) {
   const i = TYPE_INFO[t] || {}; const c = COLORS[t] || '#888';
   showTT(e,
-    `<div class="tth" style="color:${c}">${i.icon || ''} ${i.label || t}</div>` +
+    `<div class="tth" style="color:${c}">${i.icon || ''} ${escapeHTML(i.label || t)}</div>` +
     `<div class="ttb">${i.tooltip || ''}</div>` +
     `<div class="tts" style="color:#aaa">&#9432; Risk: ${RISK_LABEL[i.risk] || ''}</div>`);
 }
-const RISK_LABEL = {safe:'No risk — delete freely',caution:'Check for save data before deleting',verify:'Verify contents before deleting',info:'Active — not an orphan, shown for visibility only'};
+const RISK_LABEL = {safe:'Legacy heuristic — review in deckclean',caution:'Check for save data before deleting',verify:'Verify contents before deleting',info:'Active — not an orphan, shown for visibility only'};
 function pathTT(e, r) {
   const parts = r.path.split('/').filter(Boolean);
   const parent = '/' + parts.slice(0,-1).join('/');
   showTT(e,
     `<div class="tth">&#x1F4C1; Location</div>` +
-    `<div class="ttp">${r.path}</div>` +
-    `<div class="tts" style="color:#7ab6d8;margin-top:5px">Parent dir: ${parent}</div>` +
+    `<div class="ttp">${escapeHTML(r.path)}</div>` +
+    `<div class="tts" style="color:#7ab6d8;margin-top:5px">Parent dir: ${escapeHTML(parent)}</div>` +
     `<div class="tts" style="color:#4fc3f7;margin-top:5px">Click to copy the full path</div>`);
 }
 
@@ -4150,9 +3874,9 @@ function copyPath(path) {
 }
 function nameTT(e, r) {
   showTT(e,
-    `<div class="tth">&#x1F3AE; ${r.name}</div>` +
-    `<div class="ttb">AppID: ${r.appid}</div>` +
-    `<div class="tts">Size: ${r.size}</div>`);
+    `<div class="tth">&#x1F3AE; ${escapeHTML(r.name)}</div>` +
+    `<div class="ttb">AppID: ${escapeHTML(r.appid)}</div>` +
+    `<div class="tts">Size: ${escapeHTML(r.size)}</div>`);
 }
 function sizeTT(e, r) {
   showTT(e,
@@ -4228,7 +3952,7 @@ function setupCTT(canvas, segs) {
     const mx = e.clientX-r.left, my = e.clientY-r.top;
     const h = segs.find(s => s.hit(mx,my));
     if (h) {
-      ctt.innerHTML = `<strong style="color:${h.color}">${h.label}</strong>: ${h.val}`;
+      ctt.innerHTML = `<strong style="color:${h.color}">${escapeHTML(h.label)}</strong>: ${h.val}`;
       ctt.style.cssText = `display:block;left:${e.clientX+10}px;top:${e.clientY-8}px`;
     } else { ctt.style.display='none'; }
   });
@@ -4272,7 +3996,7 @@ function drawPie(cid, lid, items, lk, vk, cf) {
     const pct=(item[vk]/total*100).toFixed(1);
     const d=document.createElement('div'); d.className='li';
     d.innerHTML=`<span class="ld" style="background:${cf(item)}"></span>`+
-      `<span>${item[lk]}</span><span class="lp">${pct}%&nbsp;${fmtKB(item[vk])}</span>`;
+      `<span>${escapeHTML(item[lk])}</span><span class="lp">${pct}%&nbsp;${fmtKB(item[vk])}</span>`;
     leg.appendChild(d);
   });
 }
@@ -4309,7 +4033,7 @@ function drawBar(cid, lid, items, lk, vk, cf) {
   items.forEach((item,i)=>{
     const d=document.createElement('div'); d.className='li';
     d.innerHTML=`<span class="ld" style="background:${cf(item,i)}"></span>`+
-      `<span>${item[lk]}</span><span class="lp">${fmtKB(item[vk])}</span>`;
+      `<span>${escapeHTML(item[lk])}</span><span class="lp">${fmtKB(item[vk])}</span>`;
     leg.appendChild(d);
   });
 }
@@ -4408,7 +4132,7 @@ function render() {
     tr.appendChild(tc);
     // appid
     const ac=document.createElement('td'); ac.className='aidc'; ac.textContent=r.appid;
-    ac.addEventListener('mouseenter', e=>showTT(e,`<div class="tth">App ID</div><div class="ttb">${r.appid==='N/A'?'No AppID — orphaned game directory':r.appid}</div>`));
+    ac.addEventListener('mouseenter', e=>showTT(e,`<div class="tth">App ID</div><div class="ttb">${escapeHTML(r.appid==='N/A'?'No AppID — orphaned game directory':r.appid)}</div>`));
     ac.addEventListener('mouseleave', hideTT); tr.appendChild(ac);
     // name
     const nc=document.createElement('td'); nc.className='nc';
@@ -4527,7 +4251,7 @@ function fShowHTMLReport() {
                     --text="$lBROWSER_CUSTOM" \
                     --width=400)
                 if [ -n "$custom_browser" ]; then
-                    $custom_browser "$HTML_REPORT_FILE" 2>/dev/null &
+                    "$custom_browser" "$HTML_REPORT_FILE" 2>/dev/null &
                 fi
             fi
         else
@@ -4544,7 +4268,7 @@ function fShowHTMLReport() {
 function fCleanup() {
     fStopProgressDialog
     fStopKeepOnTop
-    rm -rf "$TMPDIR_SGF" 2>/dev/null
+    rm -rf -- "$TMPDIR_SGF"
 }
 trap fCleanup EXIT
 
@@ -4559,8 +4283,12 @@ for _arg in "$@"; do
         --no-api|--offline)  FLAG_NO_API=1 ;;
         --no-deep-scan)      FLAG_DEEP_SCAN=0 ;;
         --terminal-nav|--console-nav) FLAG_TERMINAL_NAV=1 ;;
-        --delete-safe)       FLAG_DELETE_SAFE=1 ;;
-        --yes)                FLAG_ASSUME_YES=1 ;;
+        --api)               FLAG_NO_API=0 ;;
+        --deep-scan)         FLAG_DEEP_SCAN=1 ;;
+        --delete-safe|--yes)
+            echo "Legacy bulk deletion is disabled. Use deckclean orphans to review individual entries." >&2
+            exit 4
+            ;;
         --safety=*)
             SAFETY_FILTER="${_arg#*=}"
             case "$SAFETY_FILTER" in
@@ -4577,29 +4305,24 @@ for _arg in "$@"; do
             ;;
         --debug)             DEBUG=1 ;;
         --help|-h)
-            echo "Usage: $0 [--no-api] [--no-deep-scan] [--deep-max-depth=N] [--safety=all|safe|caution|verify|info] [--terminal-nav] [--delete-safe] [--yes] [--debug]"
+            echo "Usage: $0 [--no-api] [--no-deep-scan] [--deep-max-depth=N] [--safety=all|safe|caution|verify|info] [--terminal-nav] [--api] [--deep-scan] [--debug]"
             echo "  --no-api        Disable Steam Store API name lookups"
             echo "  --no-deep-scan  Disable full-drive deep scan for non-Steam remnants"
             echo "  --deep-max-depth=N  Max find depth for deep scan (default: 6)"
             echo "  --safety=LEVEL  Filter results by category: all|safe|caution|verify|info"
             echo "                  ('info' = identified non-Steam games, not deletable)"
-            echo "  --terminal-nav  Show interactive terminal navigator to open/delete by index"
-            echo "  --delete-safe   After scanning, delete every 'safe' item (asks to type"
-            echo "                  DELETE to confirm unless --yes is also given). Never"
-            echo "                  touches 'caution', 'verify', or 'info' items. Uses the"
-            echo "                  desktop Trash when available, so deletions are reversible."
-            echo "  --yes           Skip the confirmation prompt for --delete-safe"
+            echo "  --terminal-nav  Show interactive terminal navigator to open by index"
             echo "  --debug         Enable verbose log output"
-            echo "Report is saved in the same directory as this script. By default nothing"
-            echo "is ever deleted — deletion only happens via --delete-safe or an explicit"
-            echo "action in the GUI / terminal navigator."
+            echo "Read-only reports. Use deckclean for storage removal."
             exit 0
             ;;
     esac
 done
 
-# Keep only the last 10 reports (older ones + their HTML companions are pruned)
-fCleanupOldReports
+if [ -L "$REPORT_DIR" ] || ! mkdir -p -- "$REPORT_DIR"; then
+    echo "Expected a real reports directory: $REPORT_DIR" >&2
+    exit 1
+fi
 
 # 1. Language strings
 fLanguage
@@ -4661,20 +4384,10 @@ if [ "$FLAG_DEEP_SCAN" -eq 1 ]; then
     fDeepScanNonSteamPrefixes
 fi
 
-# 7c. Now that LIBRARIES/SCAN_ROOTS are final, build the allow-list deletion targets
-# must fall under (see the DELETION ENGINE section) — needed regardless of whether
-# a delete flag was passed, since the interactive GUI/terminal navigator can trigger
-# deletion later in this same run.
-fBuildSafeDeleteRoots
 fStopProgressDialog
 
 # 8. Print and save the report (terminal + file)
 fPrintResults
-
-# 8b. Optional non-interactive cleanup of everything marked "safe"
-if [ "$FLAG_DELETE_SAFE" -eq 1 ]; then
-    fRunDeleteSafe
-fi
 
 # 9. HTML analysis report (charts, tooltips, filters) — opens in browser
 fGenerateHTML
