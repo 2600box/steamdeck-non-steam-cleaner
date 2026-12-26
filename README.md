@@ -1,156 +1,253 @@
-# Steamdeck NonSteam Cleaner
+# deckclean
 
-A single-file Bash tool for Steam Deck / SteamOS (desktop mode) that finds disk
-space wasted by **uninstalled Steam games** and correctly tells them apart from
-**non-Steam games and launchers that are still installed** — so a Ubisoft Connect
-or Epic Games title you actively play never gets flagged as junk.
+Review Steam Deck storage and remove eligible non-Steam game data over SSH while
+Steam stays in Gaming Mode. deckclean links shortcuts to their Proton prefixes,
+shader caches and Steam grid artwork. It also finds reviewed cleanup candidates
+left behind by Steam and non-Steam games.
 
-**Report-only by default.** It scans and shows you exactly what it found; nothing
-is deleted unless you explicitly ask for it.
+Requires Linux with `/proc` mounted and Python 3.10 or later. Installation runs
+as your regular user. All deckclean commands work offline.
 
-![Main view: games grouped with their leftover data, filters, and totals](screenshots/main-view.png)
+## Quick start over SSH
 
-## What it actually does
+Run these commands after signing in as the `deck` user.
 
-Steam is bad at cleaning up after itself. Uninstalling a game routinely leaves
-behind its Proton prefix (which can hold save data), its shader cache, workshop
-content, and sometimes the game files themselves — often multiple gigabytes, and
-scattered across every drive you've ever installed to. This tool walks every
-Steam library it can find and reports all of it in one place, grouped by game.
-
-### What it finds
-
-| Category | What it is |
-|---|---|
-| Orphaned Proton prefix | `compatdata/<id>` with no matching installed game |
-| Empty Proton prefix | Same, but inspected and confirmed to hold **no save data** — safe to delete outright |
-| Orphaned shader cache | `shadercache/<id>` for a game that's gone |
-| Orphaned game folder | Leftover `common/<dir>` with no install manifest |
-| Orphaned workshop content | Mods/items for a game no longer installed |
-| Partial downloads / corrupt chunks | Interrupted or failed downloads |
-| Rebuildable Steam/Mesa caches | Browser cache, icon cache, client logs, Mesa shader cache |
-| Leftover Proton archives | `proton_dist.tar` left behind after a Proton version was installed |
-| **Active non-Steam games** | Reported separately, marked "in use" — never suggested for deletion |
-
-### The non-Steam problem this solves
-
-Non-Steam shortcuts and launchers (Ubisoft Connect, Epic Games Store, Heroic,
-Lutris, standalone `.exe`s you've added yourself) don't get an `.acf` manifest, so
-a naive scanner treats every one of their Proton prefixes as an orphan the moment
-it's found. This tool cross-references `config.vdf`'s `CompatToolMapping` — the
-same data Steam itself uses to know which Proton build to launch a title with — to
-confirm a prefix is still genuinely in use before ever calling it an orphan.
-
-### Naming things correctly
-
-A leftover folder's AppID or path alone rarely tells you what game it was. Names
-are resolved, in order, from whichever source actually has an answer:
-
-1. Local `.acf` manifests and `shortcuts.vdf`
-2. Steam's own local app database (`appcache/appinfo.vdf`) — instant, works offline
-3. Inspection of a Proton prefix's contents (the installed program, or
-   game/publisher folders under Documents / Saved Games / AppData) when nothing
-   else names it
-4. The Steam Store API, as a last resort, with a persistent on-disk cache so
-   repeat scans don't re-fetch the same names
-
-Every result is also **grouped by game** — a title's Proton prefix, shader cache,
-and leftover game folder are shown together with one combined size, sorted
-biggest first, so the entries actually worth acting on are at the top.
-
-## The interface
-
-While scanning, a live progress dialog shows what's being checked — nothing sits
-there looking frozen:
-
-![Live scan progress dialog](screenshots/progress-dialog.png)
-
-When [PyGObject/GTK3](https://pygobject.readthedocs.io/) is available (standard
-on SteamOS), the scan then opens a native, resizable window with:
-
-- A real tree view — each game is a checkable group; its individual items nest
-  underneath. Sorting by any column only reorders within its own level, so a
-  game's items never scatter across the list the way a flat list would.
-- Tick a whole game or individual items, then **Open Folder(s)** or
-  **Delete Selected**.
-- An always-visible filter toolbar (Safety / Type / Drive dropdowns + a search
-  box) — no popups.
-- **Analysis** — a breakdown of the wasted space by type, by drive/location, by
-  safety category, and the biggest consumers:
-
-  ![Space analysis dialog: totals by type and by drive](screenshots/analysis-dialog.png)
-
-- **Open HTML Report** — a self-contained, shareable analysis page with summary
-  cards, a per-game "not installed" table, and charts (see below).
-
-If GTK3 isn't available, it falls back to a `zenity`-based list with the same
-actions. Without a GUI at all, it prints a colored terminal report and offers
-`--terminal-nav`, an interactive prompt for opening or deleting entries by index.
-
-### HTML report
-
-`--no-api` or not, every scan also writes a self-contained HTML report next to
-the script — open it in any browser, or share it, no server needed:
-
-![HTML report: summary cards and games-not-installed table](screenshots/html-report-summary.png)
-![HTML report: space distribution charts by type and by drive](screenshots/html-report-charts.png)
-
-## Usage
-
-```bash
-./steamdeck-nonsteam-cleaner.sh                      # scan + interactive UI
-./steamdeck-nonsteam-cleaner.sh --no-api              # skip Steam Store API lookups (offline-safe)
-./steamdeck-nonsteam-cleaner.sh --no-deep-scan        # skip the full-drive scan for non-Steam remnants
-./steamdeck-nonsteam-cleaner.sh --safety=safe         # only report items marked "safe"
-./steamdeck-nonsteam-cleaner.sh --terminal-nav        # interactive terminal navigator, no GUI
-./steamdeck-nonsteam-cleaner.sh --delete-safe         # delete everything marked "safe" (asks to confirm)
-./steamdeck-nonsteam-cleaner.sh --delete-safe --yes   # same, no confirmation prompt (for scripting)
-./steamdeck-nonsteam-cleaner.sh --debug               # verbose logging
+```sh
+git clone --branch feature/deckclean https://github.com/2600box/steamdeck-non-steam-cleaner.git SteamDeck-Non-Steam-Cleaner
+cd SteamDeck-Non-Steam-Cleaner
+./install.sh
+~/bin/deckclean doctor
+~/bin/deckclean list
+~/bin/deckclean inspect "Resident Evil 2"
+~/bin/deckclean remove "Resident Evil 2" --dry-run
 ```
 
-Full flag list: `./steamdeck-nonsteam-cleaner.sh --help`
+The installer puts a self-contained executable in `~/bin`. Use
+`./install.sh --prefix "$HOME/.local"` to install into `~/.local/bin`.
+Run `deckclean` if the installation directory is already on your `PATH`.
+An SSH session must allocate a terminal for the menu and confirmations. For a
+one-off remote menu, use `ssh -t deck@steamdeck '~/bin/deckclean'` with your
+Deck's hostname or IP address.
 
-### Desktop launcher (optional)
+## Listing and inspecting games
 
-`steamdeck-nonsteam-cleaner.desktop` is included for Steam Deck Desktop Mode. Edit
-its `Exec=` line to the actual path of `steamdeck-nonsteam-cleaner.sh` on your
-system, then make it executable:
-
-```bash
-chmod +x steamdeck-nonsteam-cleaner.desktop
+```sh
+deckclean                           # numbered menu
+deckclean list --sort size         # allocated size, largest first
+deckclean list --all --sort title  # also include Steam manifest games
+deckclean search "resident evil"
+deckclean inspect "Resident Evil 2"
+deckclean inspect --appid 3245187291
+deckclean scan                    # refresh inventory and list storage
+deckclean report > deck-storage.txt
 ```
 
-Double-clicking it in Dolphin then runs the tool without a terminal window.
+Use `--sort appid` to sort by stored AppID. `--user` accepts a numeric account
+ID or individual SteamID64 and filters shortcut results. `--library PATH`
+adds a library and filters relevant results and cleanup plans to it.
+`--steam-root PATH` chooses the Steam installation to discover. By default
+deckclean discovers the conventional Steam locations and canonicalises aliases,
+then reads library configuration and checks mounted SteamOS removable storage.
 
-## Safety model
+An inspection might look like this.
 
-- **Nothing is ever deleted by default** — a run with no flags only scans and
-  reports.
-- Every result carries a category:
-  - ✅ **Safe** — purely rebuildable data (caches, shader files); zero risk.
-  - ⚠️ **Caution** — may hold save data; check first.
-  - 🔍 **Verify** — leftover game files; confirm before removing.
-  - ℹ️ **Info** — an active non-Steam game; not orphaned, shown for visibility only.
-- Deletion, however it's triggered, is restricted to paths inside a recognized
-  Steam library, the Steam install itself, or its cache directories — never
-  anywhere else on disk.
-- Deletions go through `gio trash` when available, so they land in the desktop
-  Trash and can be recovered; it only falls back to permanent removal if `gio`
-  isn't installed.
-- `--delete-safe` only ever touches items marked **Safe**, and still asks for a
-  typed confirmation unless `--yes` is also passed.
+```text
+Resident Evil 2 · AppID 3987654321 · account 12345678
+Executable  /home/deck/.local/share/Steam/steamapps/compatdata/3245187291/pfx/drive_c/Games/RE2/re2.exe
+prefix · ACTIVE · Resident Evil 2 · 8.3 GiB
+  /home/deck/.local/share/Steam/steamapps/compatdata/3245187291
+  installation · strong · Shortcut executable is within this prefix
+prefix · ACTIVE · Resident Evil 2 · 715.0 MiB
+  /home/deck/.local/share/Steam/steamapps/compatdata/3987654321
+  launch · strong · Directory ID matches stored shortcut AppID
+```
 
-## Requirements
+Installation data within a prefix contributes once to the total. Proton
+overhead is shown separately where the installation directory can be identified.
+Shared and protected storage is shown separately. Allocated bytes include actual
+file blocks where reported by the filesystem and count hard-linked files once.
+Logical bytes measure file lengths. Confirmed recovery remains an estimate
+because snapshots, reflinks, compression and other processes affect free space.
 
-- `bash`, `python3` (for `shortcuts.vdf` / `appinfo.vdf` parsing and the GTK UI)
-- `PyGObject` (GTK3 bindings) — optional, gives the native grouped tree view;
-  pre-installed on SteamOS
-- `zenity` — optional, used for dialogs and as the UI fallback without GTK3
-- `curl` — optional, only needed for Steam Store API name lookups
+## Removing a game
 
-Reports are saved next to the script as `reports/nonsteam_cleaner_<timestamp>.txt`
-(plain text) and a matching `.html` analysis page.
+```sh
+deckclean remove "Resident Evil 2" --dry-run
+deckclean remove "Resident Evil 2" --trash
+deckclean remove --appid 3987654321 --permanent
+```
 
-## License
+Pick a numbered result when a title matches several entries. Then toggle
+component numbers and press Enter to review exact paths, save candidates and
+the estimated recovery. Type the displayed confirmation, including the
+AppID. For example, permanent deletion of shortcut `3987654321` requires
+`PERMANENTLY DELETE 3987654321`. Type `q` or press Ctrl+C to cancel before
+confirmation. If the game or launcher is running, close it and start a fresh review.
 
-GNU General Public License v3.0
+If you installed with a shortcut and later created a separate play shortcut,
+deckclean can select both the prefix holding the executable and the prefix
+named by the play shortcut. A still-registered installer shortcut can protect
+the installation prefix as a live dependency. Review that shortcut, remove it
+from Steam if obsolete, and run a fresh plan. External installations, shared
+launchers and ambiguous prefixes are protected. Only verified per-account Steam
+grid copies can be removed as artwork. Source artwork files stay in place.
+
+After removing the data, remove the shortcut in **Gaming Mode → Select game →
+Manage → Remove non-Steam game from your library**. Follow the same steps for
+any obsolete installer shortcut you intend to remove. Steam's shortcut database
+and compatibility settings are read-only to deckclean.
+
+## Cleaning leftover prefixes and shader caches
+
+```sh
+deckclean orphans --dry-run
+deckclean orphans
+deckclean prefixes --clean
+deckclean shaders --clean --permanent
+```
+
+An interactive `orphans` session offers candidate selection. `prefixes` and
+`shaders` show all entries in their category and enter selection with `--clean`.
+Select individual numbers, type `group APPID` to select eligible entries with
+one ID, or type `shaders` to select confident orphan shader caches. Prefixes
+start deselected, including empty directories and stale mappings. Review the
+paths and type the displayed `TRASH ORPHANS` or `PERMANENTLY DELETE ORPHANS`
+confirmation.
+
+| Status | Meaning |
+| --- | --- |
+| `ACTIVE` | A shortcut, matching live prefix or process uses this storage |
+| `SHARED` | Multiple shortcuts reference the storage |
+| `ORPHANED` | Discovery found no live owner. Prefixes still require individual review |
+| `POSSIBLY_ORPHANED` | No live owner was found and potential installed content or a matching prefix remains |
+| `STALE_MAPPING` | Steam still has a compatibility assignment. Reviewable if no other blocker applies |
+| `EMPTY_PREFIX` | The prefix directory had no entries when scanned |
+| `MISSING_EXECUTABLE` | A shortcut remains registered and its executable could not be found |
+| `UNRESOLVED` | The discovery, process state or ownership evidence is incomplete |
+| `PROTECTED` | Steam manifest, shared environment or another safety rule protects it |
+
+A mapping only records a compatibility choice. Clearing it in Steam is
+unnecessary for cleanup. A mapped entry may be reviewed if no executable,
+working directory, override, manifest or process depends on the storage.
+
+## Save backups and restoration
+
+When deleting prefixes, deckclean looks in Proton's Steam user Documents,
+Saved Games, AppData and ProgramData, checks registry files, and looks for
+common save/configuration files and directories within the Windows installation.
+It skips symlinks, including links to host Documents. Review the candidate list
+with `saves` during removal. Backups are heuristic. Review any saves elsewhere
+separately before proceeding, especially for custom launchers and games that
+store data without conventional filenames.
+
+The default location is `${XDG_DATA_HOME:-$HOME/.local/share}/deckclean/backups`.
+Use `--backup-dir PATH` or `DECKCLEAN_BACKUP_DIR` to choose a private location
+outside all Steam libraries. Verification failure, insufficient disk space or
+a changed candidate set blocks a requested backup and stops removal. Use
+`--no-backup` and the separate `SKIP BACKUP` confirmation only when you accept
+possible save loss. `--backup-saves` explicitly requests the default.
+
+```sh
+deckclean backups
+deckclean restore                    # choose a verified backup
+deckclean restore BACKUP_ID --dry-run
+deckclean restore BACKUP_ID
+```
+
+Restoration verifies hashes and shows original paths. It recreates missing
+directories under the verified original library and refuses existing files,
+symlinked destinations, a recreated prefix or a different shortcut claiming
+the AppID. Restore before launching the game again. If Steam or another tool
+has already recreated the prefix, use the manifest and files in the backup
+to copy only the verified save data manually after closing the game.
+
+## Trash and permanent deletion
+
+Trash is the default. On Linux deckclean uses the freedesktop Trash format,
+with a private Trash on the relevant mount where available. Trash retains
+disk usage until those items are purged separately. If the mount does not
+support safe Trash, the operation reports that failure. To permanently delete,
+run a new review with `--permanent` and type the distinct confirmation.
+
+The final output identifies each completed move or deletion, retained backups,
+and the observed change in available space. This last number includes activity
+from other applications and the space used by backups. A partial failure or
+interruption can leave a private `.deckclean-…/item` under the original storage
+parent. Find the path and status in the operation journal under
+`${XDG_STATE_HOME:-$HOME/.local/state}/deckclean/journal`. Check the journal and
+verify the data before moving a staged item back to an unused original path.
+An item marked `erasing` may already have lost some contents. Trashed entries
+have a recorded Trash path and a matching `.trashinfo` file.
+
+## Diagnostics and options
+
+```sh
+deckclean doctor
+deckclean doctor --redacted --json
+deckclean doctor --steam-root "$HOME/.local/share/Steam"
+deckclean scan --deep
+deckclean inventory
+deckclean inventory clear
+```
+
+If discovery is incomplete, reconnect the listed storage and check file
+permissions and metadata in Steam, then rerun `doctor`. The app uses all
+discovered accounts and libraries for safety checks even when the displayed
+games are filtered. `--deep` checks extra locations one level below
+recognised removable mounts and uses the local Steam app database for names.
+`list`, `search` and `scan` update private history after successful discovery.
+History remembers titles and associations for later orphan reviews and never
+authorises deletion. Clearing inventory requires confirmation and leaves
+backups and journals available.
+
+Common options can appear before or after a subcommand. Use one of `--trash`
+and `--permanent`, and one of `--backup-saves` and `--no-backup`, for cleanup.
+`--dry-run` works with removal, orphan tools and restore. `--clean` requires
+a terminal and cannot be combined with `--json` or `--dry-run`.
+`--json` always selects read-only output, including removal and restore plans.
+Without a terminal, the default command lists shortcuts. Unattended removal
+and restoration are refused. Use `--verbose` for progress or `--debug` for
+unexpected error details on stderr. Plain output respects `NO_COLOR`.
+`--no-colour` and `--no-api` are accepted explicit defaults.
+
+Exit statuses are **0** for success, **1** for a failed or partial operation
+or incomplete discovery, **2** for invalid arguments, **3** for cancellation
+or interruption, and **4** for a safety refusal.
+
+## Updating and uninstalling
+
+```sh
+git pull --ff-only
+./install.sh
+./install.sh --uninstall
+```
+
+Use the same `--prefix` when updating or uninstalling a custom installation.
+User data remains available after uninstall. Remove the backup directory,
+inventory and journal explicitly if you intend to discard them.
+
+## Legacy interface and limits
+
+The existing [Desktop Mode launcher](steamdeck-nonsteam-cleaner.desktop) and
+`./steamdeck-nonsteam-cleaner.sh` still provide GTK/Zenity views, a terminal
+navigator and HTML reports. Edit the desktop file's `Exec=` path if you use it.
+The legacy scanner reports additional categories such as Workshop remnants
+and Steam caches using its historical heuristics. It now runs storage reporting
+only. Older bulk deletion flags are refused before scanning. Use `--api` or
+`--deep-scan` to opt into the legacy name API or expanded scan.
+
+- Automatic removal supports individual managed Proton prefixes, shader caches
+  and account grid files. Shared Wine environments, external game directories,
+  unrecognised layouts, Steam runtime files and general caches require separate
+  handling.
+- Opaque scripts and launch commands and unreadable process state can block
+  cleanup. Steam is free to update its files while running. Close games and
+  avoid starting or installing a game during a confirmed operation.
+- Save detection is heuristic and local. Some games use unconventional paths
+  or host paths outside Proton. Backups do not rely on Steam Cloud.
+- Linux automated tests use synthetic Steam installations. Physical Steam Deck,
+  Gaming Mode process visibility and microSD Trash interoperability still
+  need device verification.
+
+See [backend and JSON interface](docs/backend.md) for integration details.
+This fork retains the upstream history, attribution and [GPL-3.0 licence](LICENSE).
