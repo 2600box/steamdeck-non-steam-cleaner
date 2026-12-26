@@ -19,6 +19,8 @@ WRAPPERS = {"env", "gamemoderun", "mangohud", "gamescope"}
 OPAQUE = {"bash", "sh", "zsh", "fish", "dash", "python", "python3", "wine", "wine64",
           "flatpak", "bwrap", "proton", "steam-run", "cmd.exe", "powershell.exe"}
 OVERRIDES = {"STEAM_COMPAT_DATA_PATH", "WINEPREFIX"}
+PROTON_STEAM_FILES = {"steam.exe", "steamclient.dll", "steamclient64.dll", "steamservice.exe",
+                      "gameoverlayrenderer.dll", "gameoverlayrenderer64.dll"}
 STOCK = {"windows", "users", "programdata", "program files", "program files (x86)",
          "common files", "internet explorer", "windows media player", "windows nt",
          "windows defender", "microsoft", "microsoft.net", "desktop.ini",
@@ -84,6 +86,13 @@ def prefix_profile(path):
                     if inside(real(child), drive):
                         continue
                     return roots, True, True
+                if (folder.name.casefold() in {"program files", "program files (x86)"} and
+                        child.name.casefold() == "steam" and child.is_dir()):
+                    files = list(child.iterdir())
+                    if all(file.name.casefold() in PROTON_STEAM_FILES and file.is_file()
+                           and not file.is_symlink() for file in files):
+                        continue
+                    shared = True
                 shared |= bool(LAUNCHER.search(child.name))
                 roots.append(child)
     except OSError:

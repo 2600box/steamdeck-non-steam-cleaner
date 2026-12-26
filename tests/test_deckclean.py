@@ -196,6 +196,15 @@ class MetadataTests(Fixture):
         write(prefix / "pfx/drive_c/Games/Another/Game.exe")
         self.assertEqual(self.plan().assessments[0].classification, "PROTECTED")
 
+    def test_proton_steam_stub_is_allowed_but_windows_steam_install_is_protected(self):
+        prefix, _ = self.game()
+        stub = prefix / "pfx/drive_c/Program Files (x86)/Steam"
+        write(stub / "steam.exe")
+        write(stub / "steamclient64.dll")
+        self.assertTrue(self.plan().assessments[0].reviewable)
+        write(stub / "steamapps/common/Other Game/Game.exe")
+        self.assertEqual(self.plan().assessments[0].classification, "PROTECTED")
+
     def test_external_installation_and_artwork(self):
         exe = write(self.base / "Game With Spaces" / "run.exe")
         custom_art = write(self.base / "art.png")
