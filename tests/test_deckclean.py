@@ -15,6 +15,7 @@ from unittest.mock import patch
 from deckcleanlib import saves, vdf
 from deckcleanlib.fs import Refusal
 from deckcleanlib.inventory import Inventory, measure
+from deckcleanlib.processes import running, snapshot
 from deckcleanlib.removal import checked_target, execute, game_plan, orphan_plan
 from deckcleanlib.state import State
 from deckcleanlib.steam import Storage, appid, discover, gameid
@@ -23,6 +24,24 @@ REPO = Path(__file__).resolve().parents[1]
 A = 3245187291
 B = 3987654321
 C = 3355522222
+
+# Subprocess tests run the real CLI with the fixture's process table. The
+# production launcher always uses /proc and has no override flag.
+CLI_BOOT = """
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+import sys
+from deckcleanlib.cli import main
+from deckcleanlib.processes import running, snapshot
+
+proc = Path(sys.argv.pop(1))
+with patch("deckcleanlib.removal.running", partial(running, proc=proc)), \
+     patch("deckcleanlib.removal.snapshot", partial(snapshot, proc=proc)), \
+     patch("deckcleanlib.cli.running", partial(running, proc=proc)), \
+     patch("deckcleanlib.cli.snapshot", partial(snapshot, proc=proc)):
+    raise SystemExit(main())
+"""
 
 
 def binary(obj):
@@ -66,6 +85,13 @@ class Fixture(unittest.TestCase):
         patcher = patch.dict(os.environ, self.env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.proc = self.base / "proc"
+        self.proc.mkdir()
+        for name, function in (("running", running), ("snapshot", snapshot)):
+            patcher = patch(f"deckcleanlib.removal.{name}",
+                            side_effect=lambda *args, function=function: function(*args, proc=self.proc))
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.rows = {}
         self.write_accounts("42")
         self.libraries()
@@ -117,9 +143,12 @@ class Fixture(unittest.TestCase):
         inventory = inventory or self.inventory()
         return game_plan(inventory, inventory.games[0])
 
+    def cli_command(self, *args):
+        return [sys.executable, "-c", CLI_BOOT, str(self.proc), "--steam-root", str(self.root), *args]
+
     def cli(self, *args, status=0):
-        proc = subprocess.run([sys.executable, str(REPO / "deckclean"), "--steam-root", str(self.root), *args],
-                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
+        proc = subprocess.run(self.cli_command(*args), cwd=REPO, env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8)
         self.assertEqual(proc.returncode, status, (proc.stdout, proc.stderr))
         return proc.stdout
 
@@ -351,11 +380,33 @@ class OrphanAndSafetyTests(Fixture):
                                  env={**self.env, "STEAM_COMPAT_DATA_PATH": str(prefix)})
         self.addCleanup(child.wait, timeout=5)
         self.addCleanup(child.terminate)
+        (self.proc / str(child.pid)).symlink_to(Path("/proc") / str(child.pid), target_is_directory=True)
         plan = self.plan()
         selected = [item.storage for item in plan.assessments]
         self.assertIn(child.pid, plan.review(selected)["running_pids"])
         with self.assertRaisesRegex(Refusal, "processes are running"):
             execute(plan, selected, self.discovery, self.state, mode="permanent")
+        self.assertTrue(prefix.exists())
+
+    def test_unreadable_process_environment_is_a_safety_blocker(self):
+        prefix, _ = self.game()
+        pid = self.proc / "123"
+        write(pid / "status", f"Uid:\t{os.geteuid()}\n")
+        write(pid / "cmdline", b"unverifiable\0")
+        write(pid / "environ", b"")
+        read = Path.read_bytes
+
+        def denied(path):
+            if path == pid / "environ":
+                raise PermissionError("Process environment is unreadable")
+            return read(path)
+
+        plan = self.plan()
+        selected = [item.storage for item in plan.assessments]
+        with patch.object(Path, "read_bytes", denied):
+            self.assertEqual(plan.review(selected)["unreadable_pids"], [123])
+            with self.assertRaisesRegex(Refusal, "Could not verify process state"):
+                execute(plan, selected, self.discovery, self.state, mode="permanent")
         self.assertTrue(prefix.exists())
 
     def test_symlink_storage_entry_is_refused(self):
@@ -608,9 +659,8 @@ class ExecutionTests(Fixture):
         unrelated = write(self.prefix(C) / "pfx/drive_c/other.exe")
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
-        proc = subprocess.Popen([sys.executable, str(REPO / "deckclean"), "--steam-root", str(self.root),
-                                 "remove", "exam", "--permanent"], env=self.env,
-                                stdin=slave, stdout=slave, stderr=slave)
+        proc = subprocess.Popen(self.cli_command("remove", "exam", "--permanent"), cwd=REPO,
+                                env=self.env, stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         self.addCleanup(proc.wait, timeout=5)
         self.addCleanup(proc.terminate)
